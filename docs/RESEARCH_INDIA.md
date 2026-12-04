@@ -101,3 +101,70 @@ protection.
   replica beats both, the card says so.
 - **What would count as evidence of skill.** A large+mid excess over the Nifty 500 whose 95% interval lies above
   zero, in a test that is not one of many tried. Anything weaker is reported as "no proven edge".
+
+## 4. Results (run 2026-12-04, test window 2011-01-03 → 2026-12-03)
+
+The design above, run once. 63 walk-forward folds per model, about 21 minutes on the RTX 2070. Code: `ts india honest`.
+Result file: `reports/alpha/india_honest.json`.
+
+**The model has a real, persistent signal in India, unlike in the US.**
+
+| score | 21-day rank IC (t) | 63-day IC | top decile vs average stock, per 21 days |
+|---|---|---|---|
+| **base model** | **+0.103 (8.9)**, positive in all 16 years (lowest +0.037 in 2023) | +0.129 | **+1.50%** |
+| factor-neutral model | +0.075 (10.9) | +0.086 | +1.16% |
+| 12-1 momentum | +0.049 (4.1) | +0.066 | +0.60% |
+| momentum-30 style score | +0.038 (3.0) | +0.063 | +0.88% |
+| low volatility | +0.064 (4.8) | +0.087 | −0.03% |
+| no upper-band locks | +0.037 (6.3) | +0.042 | +0.17% |
+| delivery change | +0.021 (4.3) | +0.014 | −0.01% |
+| short-term reversal | −0.005 (−1.3) | −0.036 | −0.72% |
+
+For comparison, the US production model's honest IC is about +0.03 and was near zero over the last 12 months.
+
+**Books** (four tranches, 15 bps per side, price returns; cash earns nothing):
+
+| book | CAGR | Sharpe | max drawdown | volatility | vs Nifty 500 per year (95% CI) |
+|---|---|---|---|---|---|
+| **momentum-30 style** (30 names, 6-monthly) | **+20.3%** | 1.04 | −36.0% | 20% | **+9.0% (+3.5, +14.4)** |
+| 12-1 momentum, top-20, all 500 | +15.9% | 1.07 | −31.6% | 15% | +4.4% (−2.6, +10.5) |
+| **base model, top-20, all 500** | **+15.5%** | **1.71** | **−16.9%** | 9% | +3.4% (−1.5, +8.8) |
+| **base model, top-20, large+mid** (pre-registered main book) | **+13.4%** | **1.41** | **−17.4%** | 9% | +1.6% (−3.5, +6.9) |
+| factor-neutral model, top-20, large+mid | +10.4% | 1.17 | −18.9% | 9% | −1.2% (−5.3, +3.4) |
+| Nifty 500 (price index) | +10.6% | 0.71 | −38.3% | 16% | |
+| Nifty 50 (price index) | +9.6% | 0.64 | −38.4% | 16% | |
+| equal-weight large+mid universe | +9.4% | 0.56 | −55.0% | 20% | −0.6% |
+| low volatility, top-20, large+mid | +8.6% | 0.99 | −16.6% | 9% | −2.8% |
+| short-term reversal, top-20, large+mid | +2.7% | 0.30 | −35.7% | 11% | −8.2% (−12.6, −3.7) |
+
+Reading this:
+
+- **Live model.** By the pre-set rule, live picks use the base model: its large+mid Sharpe (1.41) beats the factor-neutral model's (1.17).
+- **The model's book is a risk reducer that keeps up with the market.** It has twice the Sharpe ratio and less than half the drawdown of the Nifty 500. It runs at 9% volatility, about half the index's, because of the regime overlay, the volatility brake and the cash it holds. Its excess return is positive but not proven.
+- **What actually beat the index with confidence is momentum**, the Nifty200 Momentum 30 style rule. This is the literature's prediction (§1). As pre-registered, the picks card and the API say so.
+- **Delivery and band-lock features carry some signal** in IC terms, but neither is a strategy on its own.
+- **Short-term reversal fails in India's large+mid caps.** It is negative with a 95% interval below zero.
+- **Rebalance day barely matters.** Across the four start days the base book ranges from 12.6% to 14.0%/yr, and momentum-30 from 18.0% to 21.0%.
+- **Execution timing barely matters.** NSE publishes delivery data in the evening, so the main books were re-run trading at the next session's close instead of the same close. The base book went from 13.4% to 13.1%/yr (Sharpe 1.41 → 1.39). Momentum-30 stayed at 20.3%. The results are not an artefact of same-day execution.
+
+**Limits**
+
+- Price returns only. Dividends would add about 1–1.5%/yr to both the books and the index.
+- Cash earns nothing in the test. Indian T-bills pay about 6–7%, so a book that is half in cash part of the time is understated relative to a real account.
+- The universe ranks by turnover, not free-float market cap.
+- Demergers and large special dividends appear as price drops. There are 54 such extreme days in 1.9 million universe rows; those below −85% are cut out as series breaks.
+- 15 years is a single history, and India's 2014–2024 bull market flatters every long-only book.
+- The test was examined once. The variants (two models, six literature scores, two universes) were all fixed in advance and are all reported.
+
+**Next steps that would matter most:**
+
+- point-in-time fundamentals (value was the second-strongest Indian factor in §1);
+- a model that blends with momentum-30 instead of competing with it;
+- crediting cash with the T-bill rate.
+
+## 5. Where to see it
+
+- **Daily job:** `ts india daily` runs at 10:00 ET, after NSE publishes the day's files. It writes `~/trade-ops/briefs/india-latest.md`, which the 05:15 digest quotes.
+- **Paper books** (₹10 lakh each, in `~/trade-ops/portfolio/india/`): `in_top20`, its equal-weight control `in_ew250`, and `in_nifty50`.
+- **API and website:** `docs/API.md`, live at `trade.duttaarka.com` once DNS is in place.
+

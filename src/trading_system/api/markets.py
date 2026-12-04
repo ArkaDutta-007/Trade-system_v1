@@ -178,6 +178,12 @@ def _honest_in(cfg) -> dict:
         txt = (f"Evidence: on the honest test with failed stocks included ({h['window'][0]} → {h['window'][1]}) this model's large+mid top-20 book made "
                f"{book.get('cagr', 0):+.1%}/yr against the Nifty 500's {n500.get('cagr', 0):+.1%}; its top-decile picks beat the average stock by "
                f"{(ic.get('top_decile_21d') or 0):+.2%} per 21 days (rank IC {ic.get('ic21', 0):+.3f}).")
+        m30 = b.get("momentum-30 style · large+mid", {})
+        ex = (h.get("excess_vs_nifty500") or {}).get("momentum-30 style · large+mid", {})
+        if m30 and m30.get("cagr", -9) > book.get("cagr", 9):            # pre-registered (RESEARCH_INDIA §3): say so when momentum wins
+            txt += (f" A plain momentum rule (Nifty200 Momentum 30 style) did better: {m30['cagr']:+.1%}/yr, beating the Nifty 500 by "
+                    f"{ex.get('excess', 0):+.1%}/yr (95% interval {ex.get('lo', 0):+.1%} to {ex.get('hi', 0):+.1%}), at twice the drawdown "
+                    f"({m30.get('maxdd', 0):+.0%} vs the model book's {book.get('maxdd', 0):+.0%}).")
     return {"text": txt, "honest_test": {"window": h.get("window"), "live_model": lm, "book_large_mid": book, "nifty500": n500,
                                          "momentum30": b.get("momentum-30 style · large+mid"), "ic": ic},
             "caveats": ["Returns are price returns (dividends not included), as is the Nifty 500 benchmark used.",

@@ -249,6 +249,9 @@ class NSEStore:
         # one row per symbol and day: EQ preferred over BE over BZ (a name moving to surveillance keeps its history)
         rank = pl.col("series").replace_strict({"EQ": 0, "BE": 1, "BZ": 2}, default=3)
         df = df.with_columns(_r=rank).sort(["date", "symbol", "_r"]).unique(subset=["date", "symbol"], keep="first").drop("_r")
+        # files before ~2011 carry no ISIN: take the symbol's nearest known one (needed to tell company shares, INE…,
+        # from ETFs and fund units, INF…)
+        df = df.sort(["symbol", "date"]).with_columns(isin=pl.col("isin").backward_fill().over("symbol").forward_fill().over("symbol"))
         df.sort(["symbol", "date"]).write_parquet(self.bhav_path, compression="zstd")
         return df
 
@@ -337,8 +340,10 @@ class NSEStore:
             if (t, d) in used or gg is None or not (gg > 0):
                 continue
             for r in STD_RATIOS:
-                for R in (r, 1 / r):                              # split/bonus (q≈1/R) or consolidation (q≈R)
-                    if abs(math.log(qq) + math.log(R)) < 0.04 and abs(math.log(gg) + math.log(R)) < 0.08:
+                # splits and bonuses only (the price falls by 1/R). A one-day RISE of +33/50/100% is far more often a real
+                # move on a day without a price band than a reverse split, which is rare in India; those stay unadjusted.
+                for R in (r,):
+                    if qq < 1 and abs(math.log(qq) + math.log(R)) < 0.04 and abs(math.log(gg) + math.log(R)) < 0.08:
                         out.append((t, d, float(R), "pattern"))
                         used.add((t, d))
                         break

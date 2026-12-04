@@ -1,0 +1,17 @@
+[Unit]
+Description=Cloudflare tunnel: api.duttaarka.com → the research API on this machine (outbound-only; no inbound port)
+After=network-online.target trade-api.service
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=600
+
+[Service]
+ExecStart=/home/ad2688/bin/cloudflared --no-autoupdate tunnel --config /home/ad2688/.cloudflared/config.yml run
+Restart=always
+RestartSec=15
+Environment=HOME=/home/ad2688
+StandardOutput=append:/home/ad2688/trade-ops/logs/trade-tunnel.log
+StandardError=append:/home/ad2688/trade-ops/logs/trade-tunnel.log
+
+[Install]
+WantedBy=default.target

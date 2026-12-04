@@ -56,6 +56,8 @@ def test_split_factors_from_yahoo_and_from_the_price_pattern():
     assert rows[("RELIANCE.NS", days[4])] == (2.0, "yahoo")                     # moved to the day the price halved
     assert rows[("DEAD.NS", days[2])][1] == "pattern" and rows[("DEAD.NS", days[2])][0] == pytest.approx(3.0)
     assert ("DEAD.NS", days[5]) not in rows                                      # a −20% day is a real move, not a split
+    up = pl.DataFrame({"ticker": ["JUMP.NS"] * 3, "date": days[:3], "q": [1.0, 2.0, 1.0], "g": [1.0, 2.0, 1.0]})
+    assert NSEStore._split_factors(up, act.clear()).height == 0                  # a doubling is never read as a reverse split
 
 
 def test_forward_returns_keep_failed_names_at_their_last_price():

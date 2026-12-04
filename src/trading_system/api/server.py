@@ -29,6 +29,7 @@ from typing import Literal
 import numpy as np
 import polars as pl
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -41,18 +42,56 @@ _heavy = threading.Semaphore(2)               # at most two simulations at a tim
 _bearer = HTTPBearer(auto_error=False)
 
 
+# The public site (GitHub Pages) and local development pages may call the API from a browser.
+ORIGINS = ["https://trade.duttaarka.com", "http://localhost:8080", "http://127.0.0.1:8080"]
+LIMITS = {"default": 120, "heavy": 12}       # requests per minute per client
+_hits: dict[tuple[str, str], list[float]] = {}
+_fails: dict[str, list[float]] = {}
+_rl_lock = threading.Lock()
+
+
 def _token() -> str:
     return TOKEN_PATH.read_text().strip() if TOKEN_PATH.exists() else ""
 
 
-def auth(cred: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> None:
+def client_ip(request: Request) -> str:
+    """The caller's address. Behind the Cloudflare tunnel every request arrives from localhost, so the edge's
+    CF-Connecting-IP header is the real client; it is trusted only on those local connections."""
+    peer = request.client.host if request.client else "?"
+    if peer in ("127.0.0.1", "::1"):
+        return request.headers.get("cf-connecting-ip") or peer
+    return peer
+
+
+def _window(store: dict, key, limit: int, now: float, span: float = 60.0) -> bool:
+    q = [t for t in store.get(key, []) if now - t < span]
+    ok = len(q) < limit
+    if ok:
+        q.append(now)
+    store[key] = q
+    return ok
+
+
+def auth(request: Request, cred: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> None:
+    ip, now = client_ip(request), time.time()
+    with _rl_lock:
+        if len([t for t in _fails.get(ip, []) if now - t < 600]) >= 20:       # 20 wrong tokens in 10 min → locked out
+            raise HTTPException(429, "too many failed attempts; try again later")
     tok = _token()
     if not tok or cred is None or not hmac.compare_digest(cred.credentials.encode(), tok.encode()):
+        with _rl_lock:
+            _fails.setdefault(ip, []).append(now)
         raise HTTPException(401, "missing or wrong token")
+    kind = "heavy" if (request.url.path.startswith("/v1/simulate") or request.query_params.get("narrative") in ("true", "1")) else "default"
+    with _rl_lock:
+        if not _window(_hits, (ip, kind), LIMITS[kind], now):
+            raise HTTPException(429, f"rate limit: {LIMITS[kind]} {kind} requests per minute")
 
 
-app = FastAPI(title="Trade-system research API", version="1.0",
+app = FastAPI(title="Trade-system research API", version="1.1",
               description="Forecasts, reasoned picks and simulations for US and Indian stocks. Paper research only — not advice, no trading.")
+app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"],
+                   max_age=3600)
 REG: Registry | None = None
 
 
@@ -353,4 +392,6 @@ def simulate_backtest(req: BacktestSim):
         if bench is not None:
             out["benchmark"] = {"name": bench[0], **sim.stats(bench[1], dates)}
             out["excess_vs_benchmark"] = sim.excess_ci(rets, bench[1], n_boot=300)
+            be = np.cumprod(1 + bench[1])
+            out["benchmark_curve"] = [[str(dates[i]), round(float(be[i]), 4)] for i in range(0, len(be), step)]
     return out

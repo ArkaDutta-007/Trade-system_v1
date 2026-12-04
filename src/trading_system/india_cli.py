@@ -166,3 +166,18 @@ def api_serve(host: str = typer.Option("0.0.0.0"), port: int = typer.Option(8765
     d = _private()
     kw = {"ssl_keyfile": str(d / "api_key.pem"), "ssl_certfile": str(d / "api_cert.pem")} if tls else {}
     uvicorn.run("trading_system.api.server:app", host=host, port=port, workers=1, log_level="info", access_log=True, **kw)
+
+
+@api_app.command("publish")
+def api_publish(push: bool = typer.Option(True, help="force-push the site to the gh-pages branch"),
+                dest: str = typer.Option("", help="build directory (default ~/trade-ops/site)")):
+    """Build the web app + encrypted snapshot and publish it to GitHub Pages (trade.duttaarka.com)."""
+    import logging
+    from .api import publish as PB
+    logging.getLogger().setLevel(logging.WARNING)
+    d = Path(dest) if dest else Path(os.environ.get("TS_OPS", str(Path.home() / "trade-ops"))) / "site"
+    info = PB.build_site(d)
+    rprint(f"site built in {d}: snapshot {info['bytes_plain'] / 1e6:.1f} MB before compression · " + " · ".join(f"{m} {a} ({n} names)" for m, (a, n) in info["markets"].items()))
+    if push:
+        rprint(f"pushed gh-pages {PB.push(d)} → https://{PB.DOMAIN}")
+

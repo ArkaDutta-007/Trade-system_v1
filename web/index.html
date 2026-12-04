@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trade Research — Arka Dutta</title>
+<meta name="robots" content="noindex, nofollow">
+<meta name="description" content="Private research dashboard: model forecasts, reasoned picks and simulations for US and Indian stocks.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">Trade Research <span class="sub">US · India</span></div>
+  <div class="markets" role="tablist">
+    <button data-m="us" class="mk on" role="tab">🇺🇸 US</button>
+    <button data-m="in" class="mk" role="tab">🇮🇳 India</button>
+  </div>
+  <div class="right"><span id="mode" class="badge">locked</span><button id="lock" class="ghost" title="Forget the token on this device">Lock</button></div>
+</header>
+
+<section id="login" class="card login">
+  <h1>Private research dashboard</h1>
+  <p>Model forecasts with the reasoning behind each pick, today's books, Monte Carlo simulations and honest backtests, for US and Indian stocks. Enter your access token to unlock.</p>
+  <form id="loginForm">
+    <label>Access token <input id="tok" type="password" autocomplete="current-password" required></label>
+    <label class="small">Backend <input id="api" type="url" value="https://api.duttaarka.com"></label>
+    <label class="chk"><input id="remember" type="checkbox" checked> Remember on this device</label>
+    <button type="submit">Unlock</button>
+    <p id="loginMsg" class="msg"></p>
+  </form>
+</section>
+
+<main id="app" hidden>
+  <nav class="tabs">
+    <button data-t="picks" class="tab on">Picks</button>
+    <button data-t="forecast" class="tab">Forecast</button>
+    <button data-t="simulate" class="tab">Simulate</button>
+    <button data-t="backtest" class="tab">Backtest</button>
+    <button data-t="evidence" class="tab">Evidence</button>
+  </nav>
+  <div id="statusLine" class="status"></div>
+
+  <section data-p="picks" class="pane">
+    <div id="picks" class="grid"></div>
+  </section>
+
+  <section data-p="forecast" class="pane" hidden>
+    <form id="searchForm" class="row">
+      <input id="q" placeholder="Ticker or company (e.g. NVDA, RELIANCE, Tata)" autocomplete="off">
+      <button type="submit">Search</button>
+    </form>
+    <div id="results" class="results"></div>
+    <div id="detail"></div>
+  </section>
+
+  <section data-p="simulate" class="pane" hidden>
+    <form id="simForm" class="card form">
+      <h2>Monte Carlo of a portfolio</h2>
+      <label>Holdings <textarea id="hold" rows="3" placeholder="picks   — or —   AAPL=0.4, MSFT=0.3, NVDA=0.3"></textarea></label>
+      <div class="row3">
+        <label>Horizon (sessions) <input id="hz" type="number" value="21" min="1" max="252"></label>
+        <label>Paths <input id="paths" type="number" value="5000" min="200" max="20000" step="100"></label>
+        <label>Drift <select id="drift"><option value="model">model (calibrated E[r])</option><option value="historical">historical</option><option value="zero">zero</option></select></label>
+      </div>
+      <button type="submit">Run simulation</button>
+      <p class="hint">Block bootstrap of the holdings' joint daily returns over the last 3 years: keeps their correlation and fat tails.</p>
+    </form>
+    <div id="simOut"></div>
+  </section>
+
+  <section data-p="backtest" class="pane" hidden>
+    <form id="btForm" class="card form">
+      <h2>Replay the book on honest walk-forward scores</h2>
+      <div class="row3">
+        <label>Model <select id="btModel"></select></label>
+        <label>Universe <select id="btUni"></select></label>
+        <label>Top k <input id="btK" type="number" value="20" min="5" max="100"></label>
+        <label>Rebalance (sessions) <input id="btReb" type="number" value="21" min="5" max="126"></label>
+        <label>Cost (bps per side) <input id="btCost" type="number" value="10" min="0" max="200" step="1"></label>
+        <label>Start <input id="btStart" type="date"></label>
+      </div>
+      <button type="submit">Run backtest</button>
+      <p class="hint">Each date is scored by a model trained only on earlier data; the universe is point in time with failed companies included.</p>
+    </form>
+    <div id="btOut"></div>
+  </section>
+
+  <section data-p="evidence" class="pane" hidden>
+    <div id="evidence"></div>
+  </section>
+</main>
+
+<footer>Research and paper trading only — not investment advice; nothing here places trades. Forecasts are model estimates with wide uncertainty.</footer>
+<script src="app.js"></script>
+</body>
+</html>

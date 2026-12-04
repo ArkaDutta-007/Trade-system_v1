@@ -176,6 +176,8 @@ digest_step "Regime & fragility — where are we, when was it like this" 300 ts 
 digest_step "🇮🇳 India — picks and paper books (latest NSE close)" 60 sh -c "cat '$OPS/briefs/india-latest.md' 2>/dev/null || echo 'India job has not produced picks yet (it runs at 10:00 ET).'"
 digest_step "🧪 Challenger — point-in-time model + index-minus book (shadow, paper only)" 1200 ts alpha challenger
 heavy_step "Dummy portfolios rebalance+mark" 1200 python3 $CODE/portfolio/portfolios.py --init --rebalance --mark
+# trade.duttaarka.com (GitHub Pages): the web app + an encrypted snapshot with today's US and latest India views
+heavy_step "Publish trade.duttaarka.com (encrypted snapshot)" 900 ts api publish
 digest_step "Dummy portfolios — long-run scoreboard" 300 python3 $CODE/portfolio/portfolios.py --report
 
 # Playbook briefing needs the broker snapshot, which is gitignored and may not

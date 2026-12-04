@@ -88,7 +88,8 @@ def pit_universe(px: pl.DataFrame, top: int = TOP) -> pl.DataFrame:
     """``date, ticker, liq_rank``: each day's ``top`` most traded names (63-day median turnover)."""
     return (px.sort(["ticker", "date"])
               .with_columns(med=pl.col("turnover").rolling_median(63, min_samples=40).over("ticker"))
-              .filter(pl.col("close") >= MIN_PRICE_INR, pl.col("med").is_not_null(), pl.col("series").is_in(["EQ", "BE"]))
+              .filter(pl.col("close") >= MIN_PRICE_INR, pl.col("med").is_not_null(), pl.col("series").is_in(["EQ", "BE"]),
+                      ~pl.col("isin").fill_null("").str.starts_with("INF"))   # no ETFs or fund units (INF…): company shares only
               .with_columns(liq_rank=pl.col("med").rank(descending=True, method="ordinal").over("date").cast(pl.Int32))
               .filter(pl.col("liq_rank") <= top).select("date", "ticker", "liq_rank"))
 
@@ -198,13 +199,22 @@ def neutral(pw: pl.DataFrame) -> pl.DataFrame:
 
 # ── walk-forward (honest) scores ──────────────────────────────────────────────
 
-def walk(pw: pl.DataFrame, label: str = "y", refit: int = 63, start_cut: date = TRAIN_START_CUT, progress=None) -> pl.DataFrame:
-    """Causal scores: refit every ``refit`` sessions on rows whose labels matured before the cut (purged, embargoed)."""
+def walk(pw: pl.DataFrame, label: str = "y", refit: int = 63, start_cut: date = TRAIN_START_CUT, progress=None,
+         existing: pl.DataFrame | None = None) -> pl.DataFrame:
+    """Causal scores: refit every ``refit`` sessions on rows whose labels matured before the cut (purged, embargoed).
+    With ``existing`` scores, only the folds from the last one they cover onward are recomputed (weekly extension:
+    the fold grid is fixed by ``start_cut`` and ``refit``, so earlier folds would come out the same)."""
     sp = spec(label)
     wf, rcols = M.prepare(pw, sp.features)
     cal = sorted(wf["date"].unique().to_list())
     first = next(i for i, d in enumerate(cal) if d >= start_cut)
     cuts = cal[first::refit]
+    keep = None
+    if existing is not None and existing.height:
+        done = existing["date"].max()
+        redo = [c for c in cuts if c <= done][-1:]                 # the fold that was still open
+        keep = existing.filter(pl.col("date") < redo[0]) if redo else existing
+        cuts = [c for c in cuts if not redo or c >= redo[0]]
     wd = wf.select("date", "didx").unique().sort("didx")
     parts = []
     t0 = time.time()
@@ -222,7 +232,8 @@ def walk(pw: pl.DataFrame, label: str = "y", refit: int = 63, start_cut: date = 
         if progress and (i + 1) % 8 == 0:
             progress(f"india walk {label}: {i + 1}/{len(cuts)} folds · {(time.time() - t0) / 60:.1f} min")
     s = pl.concat(parts).unpivot(index=["date", "ticker"], on=[f"s{h}" for h in H], variable_name="horizon", value_name="score")
-    return s.with_columns(pl.col("horizon").str.slice(1).cast(pl.Int32), model_id=pl.lit(f"india_wf_{label}"))
+    s = s.with_columns(pl.col("horizon").str.slice(1).cast(pl.Int32), model_id=pl.lit(f"india_wf_{label}"))
+    return s if keep is None else pl.concat([keep.select(s.columns), s], how="vertical_relaxed").sort(["date", "ticker", "horizon"])
 
 
 def composite_walked(cfg, scores: pl.DataFrame, pw: pl.DataFrame, px: pl.DataFrame, mode: str) -> tuple[pl.DataFrame, list]:
@@ -274,11 +285,12 @@ def honest(cfg, progress=print) -> dict:
     scores = {}
     for name, label, frame in (("base", "y", pw), ("fn", "yn", None)):
         p = out_dir / f"wf_{name}.parquet"
-        if p.exists():
-            scores[name] = pl.read_parquet(p)
+        old = pl.read_parquet(p) if p.exists() else None
+        if old is not None and old["date"].max() >= pw["date"].max():
+            scores[name] = old
             continue
         fr = frame if frame is not None else neutral(pw)
-        s = walk(fr, label, progress=progress)
+        s = walk(fr, label, progress=progress, existing=old)
         s.write_parquet(p)
         scores[name] = s
     comps, logs = {}, {}
