@@ -172,6 +172,8 @@ digest_step "Regime & fragility — where are we, when was it like this" 300 ts 
 # Challenger (2026-11-13): point-in-time-trained model + index-minus book, run beside production as paper books
 # (docs/RESEARCH_2026-11.md §10). ~40 s; refits itself every 63 sessions; `--init` seeds its two books once a
 # tranche exists and leaves existing books untouched.
+# India (NSE): the picks from the latest India job (it runs at 10:00 ET, after the NSE close), not re-run here.
+digest_step "🇮🇳 India — picks and paper books (latest NSE close)" 60 sh -c "cat '$OPS/briefs/india-latest.md' 2>/dev/null || echo 'India job has not produced picks yet (it runs at 10:00 ET).'"
 digest_step "🧪 Challenger — point-in-time model + index-minus book (shadow, paper only)" 1200 ts alpha challenger
 heavy_step "Dummy portfolios rebalance+mark" 1200 python3 $CODE/portfolio/portfolios.py --init --rebalance --mark
 digest_step "Dummy portfolios — long-run scoreboard" 300 python3 $CODE/portfolio/portfolios.py --report

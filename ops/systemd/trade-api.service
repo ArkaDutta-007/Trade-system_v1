@@ -1,0 +1,21 @@
+[Unit]
+Description=Trade-system research API (forecasts, reasoned picks, simulations; US + India) — HTTPS, token auth, read-only
+After=network-online.target
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=600
+
+[Service]
+WorkingDirectory=/home/ad2688/Desktop/Trade-system_v1
+ExecStart=/home/ad2688/Desktop/Trade-system_v1/venv/bin/ts api serve --host 0.0.0.0 --port 8765
+Restart=always
+RestartSec=20
+Nice=5
+Environment=HOME=/home/ad2688
+Environment=PYTHONUNBUFFERED=1
+Environment=TERM=dumb
+StandardOutput=append:/home/ad2688/trade-ops/logs/trade-api.log
+StandardError=append:/home/ad2688/trade-ops/logs/trade-api.log
+
+[Install]
+WantedBy=default.target

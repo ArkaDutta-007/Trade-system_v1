@@ -101,6 +101,14 @@ What Arka says → what you run:
   (weekly via cron `trade-weekly-retrain`; the report is
   `~/Desktop/Trade-system_v1/reports/alpha/backtest.md`). Read the
   "Read this before believing any of it" section before quoting numbers.
+- "India / Indian stocks / NSE / Nifty picks / what to buy in India" → `~/ops/bin/ts-run india picks --top 20 --universe large+mid`
+  (the India model's book of large+mid caps, point-in-time NSE data incl. failed companies, with the top reasons per pick;
+  data from the 10:00 ET India job, i.e. the last NSE close). Prices are ₹. Quote the evidence line it prints.
+  Honest-test results: `~/ops/bin/ts-run india status`. Design and results: docs/RESEARCH_INDIA.md.
+- "why is X a pick / forecast for X / explain X" → the research API, which works for both markets:
+  `~/Desktop/Trade-system_v1/venv/bin/python ~/Desktop/Trade-system_v1/ops/client/tsclient.py --url https://127.0.0.1:8765 --cert ~/trade-ops/private/api_cert.pem --token "$(cat ~/trade-ops/private/api_token)" forecast us X`
+  (`forecast in RELIANCE` for India; add `--narrative` for a written explanation). Never print the token itself.
+  Same client: `simulate us --holdings AAPL=0.5,MSFT=0.5 --horizon 21` (Monte Carlo), `backtest in --model base --start 2018-01-01`.
 - "what is the challenger / index-minus / top20_fn / is the new model better" → `~/ops/bin/ts-run alpha challenger --status`
   A second engine that runs BESIDE production as paper books only (since 2026-11-13); production picks are unchanged.
   It trains on point-in-time data that includes failed stocks and feeds three paper books: **index_minus** (the 300

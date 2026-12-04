@@ -40,6 +40,11 @@ step 3600 python ops/research/honest_weekly.py
 # Forward test of the one lead from the earnings-guidance reading (registered 2026-11-16, RESEARCH_2026-11 §13):
 # new 8-K earnings releases for the top-300 names → Qwen (≤ $0.05 a run) → reports/alpha/guidance_live.json.
 step 1800 python ops/research/guidance_2026_11.py refresh
+# India (NSE, docs/RESEARCH_INDIA.md): refresh Yahoo split/bonus records, refit both models, recalibrate, and re-run
+# the honest test on everything to date (fresh walk-forward scores: ~20 min on the GPU).
+step 1800 ts india build --actions
+step 1800 ts india train
+step 5400 ts india honest --fresh
 echo "=== weekly retrain done fail=$FAIL $(date -Is) ===" >> "$LOG"
 tail -4 "$LOG"
 find $OPS/logs -name 'retrain-*.log' -mtime +60 -delete 2>/dev/null

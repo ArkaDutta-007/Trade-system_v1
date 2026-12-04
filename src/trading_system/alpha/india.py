@@ -1,0 +1,535 @@
+"""India engine: the Nifty-500-like universe, point in time, with its own model, honest test, forecasts and book.
+
+Built on the NSE archive (``ingestion/nse.py``), so every company that was ever among the 500 most traded is in
+the data on the days it was — failures included. Same machinery as the US engine, adapted where India differs:
+
+  universe   each day's 500 most traded common stocks (trailing 63-day median turnover, close ≥ ₹10, ≥ 40 sessions);
+             liquidity rank 1-100 = "large", 101-250 = "mid", 251-500 = "small" (point in time; the current Nifty
+             index lists are used only to label today's names)
+  features   the 31 price/volume features of the US model, the residual momentum and seasonality candidates, and
+             four India-specific ones: delivery share (5-day level and change against its 63-day norm — the share of
+             traded volume actually delivered, published by NSE) and circuit-lock counts (days in the last 21 that
+             closed locked at the high or low after a ≥ 4.5% move: the lottery-like behaviour of India's price bands).
+             No sector features: sectors are only known for today's listed names, which would leak survival.
+  labels     forward 5/21/63-session returns; a name that stops trading is scored at its last price (not dropped),
+             ranked within that day's universe
+  model      XGBoost on those features (production settings), refit every 63 sessions, plus a factor-neutral twin
+  book       the production rules (top-20, ½ equal + ½ inverse-vol, 8% cap, vol brake, half gross below the 200-day
+             trend, partial trading 0.35) without a sector cap, in the large+mid universe; costs 15 bps per side
+             (≈ 11 bps of STT, stamp duty and exchange fees + spread)
+
+Honest test (``honest``), every setting fixed before the first run — see docs/RESEARCH_INDIA.md.
+State: data/gold/india/ (panel, models, scores, calibration), data/ledger/india_forecasts.parquet,
+reports/alpha/india_honest.json, ~/trade-ops/portfolio/india/ (paper books).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from dataclasses import replace
+from datetime import date, timedelta
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+
+from ..utils import get_logger
+from . import ledger as L
+from . import model as M
+from . import panel as P
+from . import sim
+from .portfolio import BookConfig, market_regime_on, partial_rebalance, target_weights
+
+logger = get_logger(__name__)
+
+H = (5, 21, 63)
+TOP, MID_CUT, LARGE_CUT = 500, 250, 100
+MIN_PRICE_INR = 10.0
+COST_BPS = 15.0
+INDIA_EXTRA = ["deliv_5", "deliv_chg", "lock_up_21", "lock_dn_21"]
+FEATURES = tuple(P.PRICE_FEATURES + ["res_mom_12_1", "seas_21_1_5"] + INDIA_EXTRA)
+RISK = ("beta_63", "vol_63", "log_dv_21", "mom_12_1", "ret_21")      # factor-neutral target (no size: no PIT caps)
+BENCH = {"^CRSLDX": "Nifty 500", "^NSEI": "Nifty 50", "NIFTYBEES.NS": "Nifty 50 ETF (NIFTYBEES)"}
+TRAIN_START_CUT = date(2011, 1, 3)
+
+
+def root(cfg) -> Path:
+    d = cfg.path("data_gold") / "india"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ledger_path(cfg) -> Path:
+    return cfg.path("data_bronze").parent / "ledger" / "india_forecasts.parquet"
+
+
+def honest_path(cfg) -> Path:
+    return cfg.path("reports") / "alpha" / "india_honest.json"
+
+
+def store(cfg):
+    from ..ingestion.nse import NSEStore
+    return NSEStore(cfg)
+
+
+def load_prices(cfg) -> pl.DataFrame:
+    return pl.read_parquet(store(cfg).prices_path)
+
+
+def spec(label: str = "y") -> M.TrainSpec:
+    return M.TrainSpec(horizons=H, features=FEATURES, label=label)
+
+
+# ── universe and panel ────────────────────────────────────────────────────────
+
+def pit_universe(px: pl.DataFrame, top: int = TOP) -> pl.DataFrame:
+    """``date, ticker, liq_rank``: each day's ``top`` most traded names (63-day median turnover)."""
+    return (px.sort(["ticker", "date"])
+              .with_columns(med=pl.col("turnover").rolling_median(63, min_samples=40).over("ticker"))
+              .filter(pl.col("close") >= MIN_PRICE_INR, pl.col("med").is_not_null(), pl.col("series").is_in(["EQ", "BE"]))
+              .with_columns(liq_rank=pl.col("med").rank(descending=True, method="ordinal").over("date").cast(pl.Int32))
+              .filter(pl.col("liq_rank") <= top).select("date", "ticker", "liq_rank"))
+
+
+def segment_expr() -> pl.Expr:
+    return (pl.when(pl.col("liq_rank") <= LARGE_CUT).then(pl.lit("large"))
+              .when(pl.col("liq_rank") <= MID_CUT).then(pl.lit("mid")).otherwise(pl.lit("small")))
+
+
+def india_features(f: pl.DataFrame) -> pl.DataFrame:
+    """Delivery and circuit-lock features, and the two price features recomputed on split-adjusted OHLC."""
+    T = "ticker"
+    dp = pl.when(pl.col("series").is_in(["BE", "BZ"])).then(100.0).otherwise(pl.col("deliv_pct"))   # trade-for-trade: all delivered
+    r1 = pl.col("close") / pl.col("close").shift(1).over(T) - 1
+    up = ((pl.col("close") >= pl.col("high") * 0.9995) & (r1 >= 0.045)).cast(pl.Float64)
+    dn = ((pl.col("close") <= pl.col("low") * 1.0005) & (r1 <= -0.045)).cast(pl.Float64)
+    f = f.with_columns(_dp=dp, _up=up, _dn=dn,
+                       _ovn=(pl.col("open_a") / pl.col("adj_close").shift(1).over(T)).log())
+    f = f.with_columns(
+        deliv_5=pl.col("_dp").rolling_mean(5, min_samples=3).over(T),
+        lock_up_21=pl.col("_up").rolling_sum(21, min_samples=10).over(T),
+        lock_dn_21=pl.col("_dn").rolling_sum(21, min_samples=10).over(T),
+        overnight_21=pl.col("_ovn").rolling_sum(21, min_samples=10).over(T),
+        range_pos_21=((pl.col("adj_close") - pl.col("low_a").rolling_min(21, min_samples=10).over(T))
+                      / (pl.col("high_a").rolling_max(21, min_samples=10).over(T) - pl.col("low_a").rolling_min(21, min_samples=10).over(T) + 1e-9)))
+    f = f.with_columns(deliv_chg=pl.col("deliv_5") - pl.col("_dp").rolling_mean(63, min_samples=30).over(T))
+    return f.drop("_dp", "_up", "_dn", "_ovn")
+
+
+def forward_returns(px: pl.DataFrame, horizons=H) -> pl.DataFrame:
+    """``fwd_h``; a name that stops trading for good before ``h`` sessions is scored at its last price."""
+    end = px["date"].max()
+    T = "ticker"
+    out = px.sort([T, "date"]).with_columns(_last=pl.col("adj_close").last().over(T), _ld=pl.col("date").last().over(T))
+    gone = pl.col("_ld") < end - timedelta(days=21)          # stopped printing well before the data end
+    for h in horizons:
+        f = pl.col("adj_close").shift(-h).over(T) / pl.col("adj_close") - 1
+        out = out.with_columns(pl.when(f.is_not_null()).then(f).when(gone).then(pl.col("_last") / pl.col("adj_close") - 1).alias(f"fwd_{h}"))
+    return out.drop("_last", "_ld")
+
+
+def rank_labels(pw: pl.DataFrame, horizons=H) -> pl.DataFrame:
+    for h in horizons:
+        f = pl.col(f"fwd_{h}")
+        pw = pw.with_columns(((f.rank("average").over("date") - 0.5) / f.count().over("date")).alias(f"_u{h}"))
+        pw = pw.with_columns(pl.Series(f"y_{h}", P._norm_ppf(pw[f"_u{h}"].to_numpy()), dtype=pl.Float32).fill_nan(None)).drop(f"_u{h}")
+    return pw
+
+
+def build_panel(cfg, px: pl.DataFrame | None = None) -> pl.DataFrame:
+    t0 = time.time()
+    px = px if px is not None else load_prices(cfg)
+    uni = pit_universe(px)
+    names = uni["ticker"].unique().to_list()
+    p = px.filter(pl.col("ticker").is_in(names))
+    p = P.sanitize_prices(p)
+    f = P.price_features(p.sort(["ticker", "date"]))
+    f = india_features(f)
+    f = forward_returns(f)
+    f = f.with_columns(sector=pl.lit("IN"))
+    # residual momentum and seasonality need each name's unbroken history: compute them before the universe filter
+    f = P.candidate_features(f).rename({"res_mom_12_1": "_rm", "seas_21_1_5": "_ss"})
+    pw = f.join(uni, on=["date", "ticker"], how="inner")
+    pw = P.market_features(pw)                                  # equal-weight market of the universe; mkt_trend_200
+    pw = pw.with_columns(res_mom_12_1=pl.col("_rm"), seas_21_1_5=pl.col("_ss")).drop("_rm", "_ss")
+    pw = rank_labels(pw)
+    feats = [c for c in FEATURES if c in pw.columns]
+    keep = (["date", "ticker", "close", "adj_close", "volume", "turnover", "liq_rank", "series", "sector"] + feats
+            + ["mkt_trend_200", "mkt_ret_21"] + [f"fwd_{h}" for h in H] + [f"y_{h}" for h in H])
+    pw = (pw.select([c for c in keep if c in pw.columns]).with_columns([pl.col(c).cast(pl.Float32) for c in feats])
+            .with_columns(segment=segment_expr()).sort(["date", "ticker"]))
+    pw.write_parquet(root(cfg) / "panel.parquet", compression="zstd")
+    logger.info(f"india panel: {pw.height:,} rows · {pw['ticker'].n_unique():,} names · {pw['date'].min()} → {pw['date'].max()} · "
+                f"{len(feats)} features · {time.time() - t0:.0f}s")
+    return pw
+
+
+def load_panel(cfg) -> pl.DataFrame:
+    return pl.read_parquet(root(cfg) / "panel.parquet")
+
+
+def neutral(pw: pl.DataFrame) -> pl.DataFrame:
+    """``yn_h``: gaussian rank of each day's forward return after removing what beta, 63-day volatility,
+    liquidity, 12-1 momentum and the last month's return explain (per-day least squares)."""
+    from scipy.stats import rankdata
+
+    def z(c: str) -> pl.Expr:
+        x = pl.when(pl.col(c).is_finite()).then(pl.col(c))
+        return ((x - x.mean().over("date")) / (x.std().over("date") + 1e-9)).clip(-3, 3).fill_null(0.0)
+
+    ex = pw.select("date", "ticker", *[z(c).alias("x_" + c) for c in RISK], *[f"fwd_{h}" for h in H])
+    parts = []
+    for g in ex.partition_by("date"):
+        X = np.column_stack([np.ones(g.height), g.select(["x_" + c for c in RISK]).to_numpy().astype(np.float64)])
+        cols = {"date": g["date"], "ticker": g["ticker"]}
+        for h in H:
+            y = g[f"fwd_{h}"].to_numpy().astype(np.float64)
+            ok, r = np.isfinite(y), np.full(len(y), np.nan)
+            if ok.sum() >= 50:
+                res = y[ok] - X[ok] @ np.linalg.lstsq(X[ok], y[ok], rcond=None)[0]
+                r[ok] = P._norm_ppf((rankdata(res) - 0.5) / ok.sum())
+            cols[f"yn_{h}"] = r
+        parts.append(pl.DataFrame(cols))
+    lab = pl.concat(parts).with_columns([pl.col(f"yn_{h}").cast(pl.Float32).fill_nan(None) for h in H])
+    return pw.drop([c for c in pw.columns if c.startswith("yn_")]).join(lab, on=["date", "ticker"], how="left")
+
+
+# ── walk-forward (honest) scores ──────────────────────────────────────────────
+
+def walk(pw: pl.DataFrame, label: str = "y", refit: int = 63, start_cut: date = TRAIN_START_CUT, progress=None) -> pl.DataFrame:
+    """Causal scores: refit every ``refit`` sessions on rows whose labels matured before the cut (purged, embargoed)."""
+    sp = spec(label)
+    wf, rcols = M.prepare(pw, sp.features)
+    cal = sorted(wf["date"].unique().to_list())
+    first = next(i for i, d in enumerate(cal) if d >= start_cut)
+    cuts = cal[first::refit]
+    wd = wf.select("date", "didx").unique().sort("didx")
+    parts = []
+    t0 = time.time()
+    for i, cut in enumerate(cuts):
+        nxt = cuts[i + 1] if i + 1 < len(cuts) else date(2100, 1, 1)
+        ci = int(wd.filter(pl.col("date") <= cut)["didx"][-1])
+        blk = wf.filter((pl.col("date") >= cut) & (pl.col("date") < nxt))
+        X = blk.select(rcols).to_numpy().astype(np.float32)
+        cols = {"date": blk["date"], "ticker": blk["ticker"]}
+        for h in H:
+            tr = M.training_rows(wf, h, ci, sp)
+            Xt, yt = M._xy(tr, rcols, h, label)
+            cols[f"s{h}"] = np.asarray(M.AlphaGBM(sp, h, rcols).fit(Xt, yt, M.sample_weights(tr, ci, sp)).predict(X), dtype=np.float64)
+        parts.append(pl.DataFrame(cols))
+        if progress and (i + 1) % 8 == 0:
+            progress(f"india walk {label}: {i + 1}/{len(cuts)} folds · {(time.time() - t0) / 60:.1f} min")
+    s = pl.concat(parts).unpivot(index=["date", "ticker"], on=[f"s{h}" for h in H], variable_name="horizon", value_name="score")
+    return s.with_columns(pl.col("horizon").str.slice(1).cast(pl.Int32), model_id=pl.lit(f"india_wf_{label}"))
+
+
+def composite_walked(cfg, scores: pl.DataFrame, pw: pl.DataFrame, px: pl.DataFrame, mode: str) -> tuple[pl.DataFrame, list]:
+    """Score → India ledger (mode ``backtest_<model>``) → tally → horizon weights walked forward → composite."""
+    from .backtest import causal_composite, scores_to_ledger_rows
+    lp = ledger_path(cfg)
+    rows = scores_to_ledger_rows(scores, pw, mode=mode)
+    L.upsert(lp, rows)
+    L.tally(lp, px.select("date", "ticker", "adj_close"))
+    led = L.load(lp).filter(pl.col("mode") == mode)
+    comp, log = causal_composite(led, H, refit_every=63)
+    return comp.rename({"composite": "score"}), log
+
+
+# ── honest test ───────────────────────────────────────────────────────────────
+
+def benchmarks(cfg, start: str = "2005-01-01") -> pl.DataFrame:
+    """Index and ETF closes from Yahoo (price indices: no dividends, like our price-return book)."""
+    import warnings
+
+    import yfinance as yf
+    warnings.filterwarnings("ignore")
+    x = yf.download(list(BENCH), start=start, auto_adjust=True, progress=False)["Close"]
+    rows = []
+    for t in x.columns:
+        s = x[t].dropna()
+        rows += [(d.date(), t, float(v)) for d, v in s.items()]
+    out = pl.DataFrame(rows, schema={"date": pl.Date, "ticker": pl.Utf8, "adj_close": pl.Float64}, orient="row")
+    out.write_parquet(store(cfg).bronze / "benchmarks.parquet")
+    return out
+
+
+def mom30(pw: pl.DataFrame) -> pl.DataFrame:
+    """Nifty200 Momentum 30 style score (no caps): within the 200 most traded, the mean of the z-scores of 6- and
+    12-month return each divided by 1-year volatility. Fed to the book as a score; ``honest`` holds it 30-wide,
+    equal weight, rebalanced every 126 sessions."""
+    u = pw.filter(pl.col("liq_rank") <= 200).with_columns(a=pl.col("ret_126") / pl.col("vol_252"), b=pl.col("ret_252") / pl.col("vol_252"))
+    z = lambda c: (pl.col(c) - pl.col(c).mean().over("date")) / (pl.col(c).std().over("date") + 1e-9)
+    return u.select("date", "ticker", score=(z("a") + z("b")) / 2).drop_nulls("score")
+
+
+def honest(cfg, progress=print) -> dict:
+    """The pre-registered honest test (docs/RESEARCH_INDIA.md §3). Writes reports/alpha/india_honest.json."""
+    t0 = time.time()
+    px = load_prices(cfg)
+    pw = load_panel(cfg)
+    bm = benchmarks(cfg)
+    out_dir = root(cfg)
+    scores = {}
+    for name, label, frame in (("base", "y", pw), ("fn", "yn", None)):
+        p = out_dir / f"wf_{name}.parquet"
+        if p.exists():
+            scores[name] = pl.read_parquet(p)
+            continue
+        fr = frame if frame is not None else neutral(pw)
+        s = walk(fr, label, progress=progress)
+        s.write_parquet(p)
+        scores[name] = s
+    comps, logs = {}, {}
+    for name, s in scores.items():
+        comps[name], logs[name] = composite_walked(cfg, s, pw, px, f"backtest_{name}")
+        comps[name].write_parquet(out_dir / f"composite_{name}.parquet")
+    # non-learned scores from the literature, signs fixed in advance
+    lit = {"momentum 12-1": ("mom_12_1", 1), "low volatility": ("vol_252", -1), "short-term reversal": ("ret_21", -1),
+           "delivery change": ("deliv_chg", 1), "no circuit lottery": ("lock_up_21", -1)}
+    for k, (c, sgn) in lit.items():
+        comps[k] = pw.select("date", "ticker", score=pl.col(c).cast(pl.Float64) * sgn).drop_nulls("score")
+    comps["momentum-30 style"] = mom30(pw)
+    # IC by year (21 and 63 days) and top-decile value
+    labels = pw.select("date", "ticker", "fwd_21", "fwd_63")
+    res = {"run": str(date.today()), "settings": {"universe": "point-in-time top-500 by 63-day median turnover", "book_universe": "large+mid (liquidity rank ≤ 250)",
+                                                  "cost_bps_per_side": COST_BPS, "rebalance_days": 21, "tranches": [0, 5, 10, 15], "top_k": 20,
+                                                  "first_cut": str(TRAIN_START_CUT)}, "ic": {}, "books": {}, "calibration_log": logs}
+    for k, c in comps.items():
+        j = c.join(labels, on=["date", "ticker"]).drop_nulls("score")
+        g = j.drop_nulls("fwd_21").group_by("date").agg(ic=pl.corr("score", "fwd_21", method="spearman"), n=pl.len()).filter(pl.col("n") >= 30).sort("date")
+        g63 = j.drop_nulls("fwd_63").group_by("date").agg(ic=pl.corr("score", "fwd_63", method="spearman"), n=pl.len()).filter(pl.col("n") >= 30).sort("date")
+        x = g["ic"].to_numpy()[::21]
+        dec = (j.drop_nulls("fwd_21").with_columns(d=((pl.col("score").rank("ordinal").over("date") - 1) * 10 // pl.col("score").count().over("date")),
+                                                   rx=pl.col("fwd_21") - pl.col("fwd_21").mean().over("date"))
+                .filter(pl.col("d") == 9).group_by("date").agg(rx=pl.col("rx").mean()).sort("date"))
+        res["ic"][k] = {"ic21": float(g["ic"].mean()), "t21": float(x.mean() / (x.std(ddof=1) + 1e-12) * np.sqrt(len(x))) if len(x) > 3 else None,
+                        "ic63": float(g63["ic"].mean()) if g63.height else None,
+                        "by_year21": {int(y): float(v) for y, v in g.group_by(pl.col("date").dt.year()).agg(pl.col("ic").mean()).sort("date").iter_rows()},
+                        "top_decile_21d": float(dec["rx"].to_numpy()[::21].mean()) if dec.height else None}
+    # books
+    regime = {d: market_regime_on(v) for d, v in pw.group_by("date").agg(pl.col("mkt_trend_200").first()).iter_rows()}
+    mk = sim.Market(px.filter(pl.col("ticker").is_in(pw["ticker"].unique().to_list())), start=TRAIN_START_CUT, regime=regime)
+    elig = {"large+mid": pw.filter(pl.col("liq_rank") <= MID_CUT, pl.col("close") >= MIN_PRICE_INR).select("date", "ticker"),
+            "all 500": pw.filter(pl.col("close") >= MIN_PRICE_INR).select("date", "ticker")}
+    cfg_book = sim.SimConfig(cost_bps=COST_BPS)
+    series = {}
+    for k, c in comps.items():
+        for u, e in elig.items():
+            if k == "momentum-30 style":
+                if u != "large+mid":
+                    continue
+                cb = sim.SimConfig(top_k=30, rebalance=126, offsets=(0, 21, 42, 63), cost_bps=COST_BPS, trade_rate=1.0, regime_overlay=False,
+                                   book=BookConfig(min_price=0.0, min_dollar_volume=0.0, max_per_sector=1000, inv_vol_blend=0.0, max_weight=1.0, vol_target=None, top_k=30))
+                r = sim.backtest(mk, c, None, cb)
+            else:
+                r = sim.backtest(mk, c, e, cfg_book)
+            if "error" in r:
+                continue
+            series[f"{k} · {u}"] = r
+            res["books"][f"{k} · {u}"] = {**r["stats"], "by_start_day": r["by_start_day"], "turnover_per_year": r["turnover_per_year"]}
+    # equal-weight large+mid universe (the honest "own-universe" control) and the indices
+    ew = sim.backtest(mk, elig["large+mid"].with_columns(score=pl.lit(1.0)), elig["large+mid"],
+                      replace(cfg_book, top_k=MID_CUT, trade_rate=1.0, regime_overlay=False,
+                              book=BookConfig(min_price=0.0, min_dollar_volume=0.0, max_per_sector=1000, top_k=MID_CUT, inv_vol_blend=0.0, max_weight=1.0, vol_target=None)))
+    dates = series[next(iter(series))]["dates"]
+    res["books"]["equal-weight large+mid universe"] = {**ew["stats"], "turnover_per_year": ew["turnover_per_year"]}
+    series["equal-weight large+mid universe"] = ew
+    bench = {}
+    for t, name in BENCH.items():
+        b = bm.filter(pl.col("ticker") == t)
+        if b.height:
+            bench[name] = sim.benchmark_returns(mk, b, dates)
+            res["books"][f"index: {name}"] = sim.stats(bench[name], dates)
+    ref = bench.get("Nifty 500")
+    if ref is not None:
+        res["excess_vs_nifty500"] = {k: sim.excess_ci(v["returns"][-len(ref):], ref[-len(v["returns"]):], n_boot=300)
+                                     for k, v in series.items()}
+    res["window"] = [str(dates[0]), str(dates[-1])]
+    res["minutes"] = round((time.time() - t0) / 60, 1)
+    # model choice for live, the rule fixed in advance: the learned model with the higher tranched Sharpe in large+mid
+    sb = res["books"].get("base · large+mid", {}).get("sharpe", -9)
+    sf = res["books"].get("fn · large+mid", {}).get("sharpe", -9)
+    res["live_model"] = "fn" if sf > sb else "base"
+    honest_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+    honest_path(cfg).write_text(json.dumps(res, indent=1, default=str))
+    return res
+
+
+# ── live: train, score, calibrate, book ───────────────────────────────────────
+
+def train(cfg, pw: pl.DataFrame | None = None) -> dict:
+    pw = pw if pw is not None else load_panel(cfg)
+    out = {"trained_through": str(pw["date"].max()), "models": {}}
+    for name, label, frame in (("base", "y", pw), ("fn", "yn", None)):
+        fr = frame if frame is not None else neutral(pw)
+        sp = spec(label)
+        wf, rcols = M.prepare(fr, sp.features)
+        ci = int(wf["didx"].max())
+        for h in H:
+            tr = M.training_rows(wf, h, ci, sp)
+            Xt, yt = M._xy(tr, rcols, h, label)
+            m = M.AlphaGBM(sp, h, rcols).fit(Xt, yt, M.sample_weights(tr, ci, sp))
+            m.trained_through, m.n_rows = out["trained_through"], int(len(yt))
+            m.save(root(cfg) / "models" / name / f"{h}d")
+        out["models"][name] = {"rows": int(len(yt))}
+    (root(cfg) / "models" / "manifest.json").write_text(json.dumps(out, indent=1))
+    return out
+
+
+def load_models(cfg, name: str) -> dict[int, M.AlphaGBM]:
+    return {h: M.AlphaGBM.load(root(cfg) / "models" / name / f"{h}d") for h in H}
+
+
+def calibrator(cfg, name: str) -> L.Calibrator:
+    p = root(cfg) / f"calibration_{name}.json"
+    return L.Calibrator.load(p) if p.exists() else L.Calibrator()
+
+
+def calibrate(cfg, name: str) -> L.Calibrator:
+    led = L.load(ledger_path(cfg))
+    led = led.filter(pl.col("mode").is_in([f"backtest_{name}", f"live_{name}"]))
+    cal = L.Calibrator.fit(led, H, window_days=365 * 3)
+    cal.save(root(cfg) / f"calibration_{name}.json")
+    return cal
+
+
+def score(cfg, pw: pl.DataFrame, days: int = 1) -> pl.DataFrame:
+    """Score the last ``days`` dates with both models; record live rows in the India ledger; return the latest
+    cross-section with calibrated expectations per horizon and the composites."""
+    dates = sorted(pw["date"].unique().to_list())[-days:]
+    out = None
+    lp = ledger_path(cfg)
+    for name in ("base", "fn"):
+        models = load_models(cfg, name)
+        sc = M.predict_dates(pw, models, dates).with_columns(model_id=pl.lit(f"india_{name}_" + json.loads((root(cfg) / "models" / "manifest.json").read_text())["trained_through"]))
+        cal = calibrator(cfg, name)
+        sc = cal.apply(sc) if cal.horizons else sc.with_columns(exp_ret=pl.lit(None, pl.Float32), q10=pl.lit(None, pl.Float32), q90=pl.lit(None, pl.Float32))
+        rows = sc.join(pw.select("date", "ticker", entry_price=pl.col("adj_close").cast(pl.Float32)), on=["date", "ticker"], how="left").with_columns(mode=pl.lit(f"live_{name}"))
+        L.upsert(lp, rows)
+        w = cal.skill_weights(H) if cal.horizons else {h: 1 / len(H) for h in H}
+        comp = L.composite_score(sc.select("date", "ticker", "horizon", "score"), w).rename({"composite": f"comp_{name}"})
+        wide = sc.pivot(values=["score", "exp_ret", "q10", "q90"], index=["date", "ticker"], on="horizon")
+        wide = wide.rename({c: f"{c}_{name}" for c in wide.columns if c not in ("date", "ticker")})
+        part = comp.join(wide, on=["date", "ticker"], how="left")
+        out = part if out is None else out.join(part, on=["date", "ticker"], how="full", coalesce=True)
+    p = root(cfg) / "scores.parquet"
+    allp = pl.concat([pl.read_parquet(p).filter(~pl.col("date").is_in(dates)), out], how="diagonal_relaxed") if p.exists() else out
+    allp.sort(["date", "ticker"]).write_parquet(p, compression="zstd")
+    return out.filter(pl.col("date") == dates[-1])
+
+
+def live_model(cfg) -> str:
+    h = json.loads(honest_path(cfg).read_text()) if honest_path(cfg).exists() else {}
+    return h.get("live_model", "base")
+
+
+def cross_section(cfg, pw: pl.DataFrame | None = None) -> tuple[pl.DataFrame, dict]:
+    """Latest scored names with context: liquidity segment, industry and index membership, risk columns."""
+    pw = pw if pw is not None else load_panel(cfg)
+    sc = pl.read_parquet(root(cfg) / "scores.parquet")
+    last = sc["date"].max()
+    xs = sc.filter(pl.col("date") == last)
+    ctx = pw.filter(pl.col("date") == last).select("ticker", "close", "liq_rank", "segment", "vol_63", "ret_21", "ret_252", "mom_12_1",
+                                                   "deliv_5", "deliv_chg", "lock_up_21", "log_dv_21", "mkt_trend_200")
+    xs = xs.join(ctx, on="ticker", how="left")
+    up = store(cfg).universe_path
+    if up.exists():
+        xs = xs.join(pl.read_parquet(up).select("ticker", "name", "industry", nifty_segment="segment"), on="ticker", how="left")
+    lm = live_model(cfg)
+    trend = xs["mkt_trend_200"].drop_nulls()
+    meta = {"as_of": str(last), "live_model": lm, "regime_on": market_regime_on(float(trend[0]) if len(trend) else None),
+            "mkt_trend_200": float(trend[0]) if len(trend) else None, "names": xs.height}
+    return xs.with_columns(composite=pl.col(f"comp_{lm}")), meta
+
+
+def targets(xs: pl.DataFrame, meta: dict, universe: str = "large+mid", top_k: int = 20) -> pl.DataFrame:
+    """Today's book on the live composite: the production rules, no sector cap, within the chosen universe."""
+    cut = {"large": LARGE_CUT, "large+mid": MID_CUT, "all": TOP}[universe]
+    u = xs.filter(pl.col("liq_rank") <= cut, pl.col("close") >= MIN_PRICE_INR).drop_nulls(["composite", "vol_63"]).sort("ticker")
+    bk = BookConfig(top_k=top_k, min_price=0.0, min_dollar_volume=0.0, max_per_sector=1000)
+    w = target_weights(u["composite"].to_numpy(), {"dvol": (u["vol_63"] / 252 ** 0.5).to_numpy()}, bk, regime_on=meta["regime_on"])
+    key = (u["composite"].to_numpy() - u["composite"].mean()) / np.maximum((u["vol_63"] / 252 ** 0.5).to_numpy(), 1e-4) ** bk.vol_power
+    return u.with_columns(target_weight=pl.Series(w), rank_key=pl.Series(key)).filter(pl.col("target_weight") > 0).sort("target_weight", descending=True)
+
+
+# ── paper books (INR, marked on NSE sessions) ─────────────────────────────────
+
+def books_dir() -> Path:
+    d = Path(os.environ.get("TS_OPS", str(Path.home() / "trade-ops"))) / "portfolio" / "india"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+BOOKS = {"in_top20": "top-20 India model book (large+mid, production rules)", "in_ew250": "equal-weight large+mid universe (control)",
+         "in_nifty50": "Nifty 50 ETF (NIFTYBEES)"}
+
+
+def _load_book(name: str) -> dict:
+    p = books_dir() / f"{name}.json"
+    return json.loads(p.read_text()) if p.exists() else {"name": name, "created": None, "cash": 1_000_000.0, "holdings": {}, "equity_log": [], "trades": []}
+
+
+def _save_book(b: dict) -> None:
+    (books_dir() / f"{b['name']}.json").write_text(json.dumps(b, indent=1, default=str))
+
+
+def run_books(cfg, xs: pl.DataFrame, meta: dict, prices: pl.DataFrame) -> list[str]:
+    """Seed / rebalance (first session of each month, partial trading 0.35 after seeding) / mark the India books."""
+    last = prices["date"].max()
+    p = dict(prices.filter(pl.col("date") == last).select("ticker", "adj_close").iter_rows())
+    bm = store(cfg).bronze / "benchmarks.parquet"
+    if bm.exists():
+        b = pl.read_parquet(bm).filter(pl.col("ticker") == "NIFTYBEES.NS").sort("date")
+        if b.height:
+            p["NIFTYBEES.NS"] = float(b["adj_close"][-1])
+    tg = {"in_top20": {r["ticker"]: r["target_weight"] for r in targets(xs, meta).iter_rows(named=True)},
+          "in_ew250": {t: 1 / k for k in [xs.filter(pl.col("liq_rank") <= MID_CUT).height] for t in xs.filter(pl.col("liq_rank") <= MID_CUT)["ticker"].to_list()},
+          "in_nifty50": {"NIFTYBEES.NS": 1.0}}
+    lines = []
+    for name in BOOKS:
+        b = _load_book(name)
+        eq = b["cash"] + sum(q * p.get(t, b.get("last_px", {}).get(t, 0.0)) for t, q in b["holdings"].items())
+        month_start = not b["equity_log"] or b["equity_log"][-1]["date"][:7] != str(last)[:7]
+        if (b["created"] is None or month_start) and tg[name]:
+            cur = {t: q * p.get(t, 0.0) / eq for t, q in b["holdings"].items()} if eq > 0 else {}
+            names = sorted(set(cur) | set(tg[name]))
+            cw = np.array([cur.get(t, 0.0) for t in names])
+            tw = np.array([tg[name].get(t, 0.0) for t in names])
+            nw = tw if (b["created"] is None or name != "in_top20") else partial_rebalance(cw, tw, BookConfig())
+            tv = float(np.abs(nw - cw).sum())
+            eq -= eq * tv * COST_BPS / 1e4
+            b["holdings"] = {t: float(nw[i] * eq / p[t]) for i, t in enumerate(names) if nw[i] > 1e-6 and p.get(t)}
+            b["cash"] = float(eq - sum(q * p[t] for t, q in b["holdings"].items()))
+            b["trades"].append({"date": str(last), "turnover": round(tv, 3), "names": len(b["holdings"])})
+            b["created"] = b["created"] or str(last)
+        b["last_px"] = {t: p.get(t, b.get("last_px", {}).get(t, 0.0)) for t in b["holdings"]}
+        eq = b["cash"] + sum(q * b["last_px"][t] for t, q in b["holdings"].items())
+        if b["equity_log"] and b["equity_log"][-1]["date"] == str(last):
+            b["equity_log"][-1]["equity"] = round(eq, 2)
+        else:
+            b["equity_log"].append({"date": str(last), "equity": round(eq, 2)})
+        _save_book(b)
+        e0 = b["equity_log"][0]["equity"]
+        lines.append(f"{name:<11} ₹{eq:>12,.0f}  {eq / e0 - 1:+6.1%} since {b['created']}  ({len(b['holdings'])} names) — {BOOKS[name]}")
+    return lines
+
+
+def daily(cfg, retrain: bool = False, progress=print) -> dict:
+    """The daily India job: new NSE sessions → prices → panel → (weekly) refit → score → book → paper books."""
+    st = store(cfg)
+    s = st.fetch(date.today() - timedelta(days=10), progress=progress)
+    if s["fetched"] or not st.bhav_path.exists():
+        st.build_bhav()
+        st.build_prices()
+    pw = build_panel(cfg)
+    man = root(cfg) / "models" / "manifest.json"
+    if retrain or not man.exists():
+        train(cfg, pw)
+        for name in ("base", "fn"):
+            calibrate(cfg, name)
+    xs = score(cfg, pw)
+    xs, meta = cross_section(cfg, pw)
+    lines = run_books(cfg, xs, meta, load_prices(cfg))
+    return {"as_of": meta["as_of"], "fetched": s["fetched"], "names": meta["names"], "books": lines, "meta": meta}

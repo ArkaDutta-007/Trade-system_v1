@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# India (NSE) daily job — 10:00 ET Mon-Fri (20:30 IST, after NSE publishes the day's bhavcopy and delivery files).
+# New sessions → split-adjusted prices → point-in-time panel → score (both models) → book → paper books (₹).
+# Output: ~/trade-ops/briefs/india-YYYY-MM-DD.md (the 05:15 US digest quotes the latest one) and the API's India view.
+set -uo pipefail
+REPO="${TS_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+OPS="${TS_OPS:-$HOME/trade-ops}"
+cd "$REPO" || exit 1
+source venv/bin/activate
+export COLUMNS=200
+TODAY=$(date +%F)
+LOG="$OPS/logs/india-$TODAY.log"
+OUT="$OPS/briefs/india-$TODAY.md"
+echo "=== india_daily start $(date -Is) ===" >> "$LOG"
+if timeout 3600 ts india daily > "$OUT.tmp" 2>> "$LOG"; then
+  mv "$OUT.tmp" "$OUT"; cp -f "$OUT" "$OPS/briefs/india-latest.md"; RC=0
+else
+  RC=$?; echo "india daily FAILED rc=$RC" >> "$LOG"; cat "$OUT.tmp" >> "$LOG" 2>/dev/null; rm -f "$OUT.tmp"
+fi
+echo "=== india_daily done rc=$RC $(date -Is) ===" >> "$LOG"
+find "$OPS/logs" -name 'india-*.log' -mtime +60 -delete 2>/dev/null
+exit $RC

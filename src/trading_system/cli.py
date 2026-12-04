@@ -338,6 +338,9 @@ def data_insiders(config: str = "configs/default.yaml", download: bool = typer.O
 
 from .alpha.cli import alpha_app  # noqa: E402  — `ts alpha …` (alpha engine v2)
 app.add_typer(alpha_app, name="alpha")
+from .india_cli import api_app, india_app  # noqa: E402
+app.add_typer(india_app, name="india")
+app.add_typer(api_app, name="api")
 
 
 def _crawler_alive(M, store, fresh_s: float = 900.0) -> int | None:

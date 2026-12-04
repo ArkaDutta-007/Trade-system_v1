@@ -1,0 +1,168 @@
+"""``ts india …`` (NSE data, India engine) and ``ts api …`` (the remote research API)."""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import subprocess
+from datetime import date
+from pathlib import Path
+
+import polars as pl
+import typer
+from rich import print as rprint
+
+india_app = typer.Typer(add_completion=False, help="India (NSE): point-in-time data from the exchange archive, model, honest test, picks.")
+api_app = typer.Typer(add_completion=False, help="Remote research API (forecasts, reasoned picks, simulations) for other devices.")
+CONFIG_OPT = typer.Option("configs/default.yaml", help="config file")
+
+
+def _cfg(config: str):
+    from .config import get_config
+    return get_config(config)
+
+
+@india_app.command("fetch")
+def india_fetch(config: str = CONFIG_OPT, start: str = typer.Option("2008-01-01"), workers: int = typer.Option(3)):
+    """Download NSE daily files (bhavcopy + delivery) from ``start`` to today; already cached days are skipped."""
+    from .ingestion.nse import NSEStore
+    st = NSEStore(_cfg(config), workers=workers)
+    rprint(st.fetch(date.fromisoformat(start), progress=lambda m: rprint(f"[dim]{m}[/dim]")))
+    rprint(st.status())
+
+
+@india_app.command("build")
+def india_build(config: str = CONFIG_OPT, actions: bool = typer.Option(False, help="refresh Yahoo split/bonus records (weekly)")):
+    """Index lists → bhav table → (Yahoo corporate actions) → split-adjusted prices."""
+    from .ingestion.nse import NSEStore
+    st = NSEStore(_cfg(config))
+    u = st.fetch_lists()
+    bh = st.build_bhav()
+    if actions or not st.actions_path.exists():
+        top = (bh.sort(["symbol", "date"]).with_columns(m=pl.col("turnover").rolling_median(63, min_samples=40).over("symbol"))
+                 .with_columns(r=pl.col("m").rank(descending=True).over("date")).filter(pl.col("r") <= 1000)["symbol"].unique().to_list())
+        syms = sorted(set(st.listed_symbols()) | set(top) | set(u["symbol"].to_list()))
+        a = st.fetch_actions(syms)
+        rprint(f"Yahoo split/bonus records: {a.height:,} for {a['ticker'].n_unique():,} names (asked {len(syms):,})")
+    st.build_prices()
+    rprint(st.status())
+
+
+@india_app.command("panel")
+def india_panel(config: str = CONFIG_OPT):
+    from .alpha import india as I
+    pw = I.build_panel(_cfg(config))
+    rprint(f"panel {pw.height:,} rows · {pw['ticker'].n_unique():,} names · {pw['date'].min()} → {pw['date'].max()}")
+
+
+@india_app.command("honest")
+def india_honest(config: str = CONFIG_OPT, fresh: bool = typer.Option(False, help="recompute the walk-forward scores")):
+    """The pre-registered honest test (docs/RESEARCH_INDIA.md): walk-forward models, books, benchmarks."""
+    from .alpha import india as I
+    cfg = _cfg(config)
+    if fresh:
+        for n in ("base", "fn"):
+            (I.root(cfg) / f"wf_{n}.parquet").unlink(missing_ok=True)
+    r = I.honest(cfg, progress=lambda m: rprint(f"[dim]{m}[/dim]"))
+    _print_honest(r)
+
+
+def _print_honest(r: dict) -> None:
+    rprint(f"India honest test {r['window'][0]} → {r['window'][1]} ({r['minutes']} min) · live model: {r['live_model']}")
+    ex = r.get("excess_vs_nifty500", {})
+    for k, v in sorted(r["books"].items(), key=lambda kv: -kv[1].get("cagr", -9)):
+        e = ex.get(k)
+        rprint(f"  {k:<42} CAGR {v.get('cagr', 0):+6.1%}  Sharpe {v.get('sharpe', 0):5.2f}  maxDD {v.get('maxdd', 0):+6.1%}"
+               + (f"  vs Nifty 500 {e['excess']:+5.1%} [{e['lo']:+.1%}, {e['hi']:+.1%}]" if e else ""))
+    for k, v in r["ic"].items():
+        rprint(f"  IC {k:<22} 21d {v['ic21']:+.3f} (t {v['t21'] if v['t21'] is None else round(v['t21'], 1)}) · 63d {v['ic63'] if v['ic63'] is None else round(v['ic63'], 3)} · top decile {v['top_decile_21d'] or 0:+.2%}/21d")
+
+
+@india_app.command("train")
+def india_train(config: str = CONFIG_OPT):
+    from .alpha import india as I
+    cfg = _cfg(config)
+    rprint(I.train(cfg))
+    for n in ("base", "fn"):
+        c = I.calibrate(cfg, n)
+        rprint(f"calibration {n}: " + " · ".join(f"{h}d IC {c.horizons[h].ic:+.3f}" for h in sorted(c.horizons)))
+
+
+@india_app.command("daily")
+def india_daily(config: str = CONFIG_OPT, retrain: bool = typer.Option(False)):
+    """New sessions → prices → panel → score → book → paper books. Prints the picks with short reasons."""
+    import logging
+    from .alpha import india as I
+    logging.getLogger().setLevel(logging.WARNING)
+    cfg = _cfg(config)
+    r = I.daily(cfg, retrain=retrain, progress=lambda m: None)
+    rprint(f"India (NSE) · data through {r['as_of']} · {r['names']} names scored · {r['fetched']} new session(s) · model {r['meta']['live_model']} · "
+           + ("risk-on" if r["meta"]["regime_on"] else "risk-OFF (market below its 200-day trend → half gross)"))
+    india_picks(config, top=20, universe="large+mid", k=2)
+    rprint("Paper books (₹, NSE sessions):")
+    for line in r["books"]:
+        rprint("  " + line)
+
+
+@india_app.command("picks")
+def india_picks(config: str = CONFIG_OPT, top: int = typer.Option(20), universe: str = typer.Option("large+mid", help="large | large+mid | all"),
+                k: int = typer.Option(3, help="reasons per pick")):
+    """Today's India book with the main reasons for each name (from the API's reasoning layer)."""
+    from .api.markets import Registry
+    v = Registry(config).get("in")
+    rprint(f"🇮🇳 India picks · {v.as_of} · {v.model_name} · {'risk-on' if v.meta.get('regime_on', True) else 'risk-OFF: half gross'}")
+    for i, r in enumerate(v.picks(top, k), 1):
+        f = r["forecast"]
+        e = f["horizons"].get("21", {})
+        er = f" · 21d {e['exp_ret']:+.1%}" if e.get("exp_ret") is not None else ""
+        up = "; ".join(f"{d['label'].split(' (')[0]} {d['value_text']}" for d in r["drivers"]["pushing_up"][:k])
+        rprint(f"{i:>2}. *{r['ticker'].removesuffix('.NS')}* ₹{r['price']:,.0f} · {r['book']['weight']:.1%} · {r.get('segment') or ''}{er} — {up}")
+    if v.evidence.get("text"):
+        rprint(f"_{v.evidence['text']}_")
+
+
+@india_app.command("status")
+def india_status(config: str = CONFIG_OPT):
+    from .alpha import india as I
+    from .ingestion.nse import NSEStore
+    cfg = _cfg(config)
+    rprint(NSEStore(cfg).status())
+    p = I.honest_path(cfg)
+    if p.exists():
+        _print_honest(json.loads(p.read_text()))
+
+
+# ── API ──
+def _private() -> Path:
+    d = Path(os.environ.get("TS_OPS", str(Path.home() / "trade-ops"))) / "private"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@api_app.command("init")
+def api_init(rotate: bool = typer.Option(False, help="replace the token (old clients stop working)"),
+             host_ip: str = typer.Option("", help="IP to put in the certificate (default: this machine's first address)")):
+    """Create the access token and a self-signed TLS certificate (both chmod 600, never printed)."""
+    d = _private()
+    tok = d / "api_token"
+    if rotate or not tok.exists():
+        tok.write_text(secrets.token_urlsafe(32) + "\n")
+        os.chmod(tok, 0o600)
+        rprint(f"token written to {tok} (read it there; it is not shown)")
+    key, crt = d / "api_key.pem", d / "api_cert.pem"
+    if rotate or not crt.exists():
+        ip = host_ip or subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()[0]
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt), "-days", "825",
+                        "-subj", "/CN=trade-system-api", "-addext", f"subjectAltName=IP:{ip},IP:127.0.0.1,DNS:localhost"],
+                       check=True, capture_output=True)
+        os.chmod(key, 0o600)
+        rprint(f"certificate for {ip} → {crt} (copy this file to client devices to verify the server)")
+
+
+@api_app.command("serve")
+def api_serve(host: str = typer.Option("0.0.0.0"), port: int = typer.Option(8765), tls: bool = typer.Option(True)):
+    """Serve the API (HTTPS by default)."""
+    import uvicorn
+    d = _private()
+    kw = {"ssl_keyfile": str(d / "api_key.pem"), "ssl_certfile": str(d / "api_cert.pem")} if tls else {}
+    uvicorn.run("trading_system.api.server:app", host=host, port=port, workers=1, log_level="info", access_log=True, **kw)

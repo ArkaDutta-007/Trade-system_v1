@@ -124,6 +124,11 @@ def main() -> int:
     out["challenger_top20_fn"] = {**stats(np.mean([r[-m:] for r in rs], axis=0)), "by_start_day": [cagr(r) for r in rs], "median": float(np.median([cagr(r) for r in rs]))}
     out["minutes"] = round((time.time() - t0) / 60, 1)
     C.honest_path(cfg).write_text(json.dumps(out, indent=1, default=str))
+    # keep the walk-forward composites (date, ticker, score) for the API's backtest replays
+    keep = cfg.path("data_gold") / "honest"
+    keep.mkdir(parents=True, exist_ok=True)
+    for name, c in (("production", comps["production"]), ("challenger", comps["challenger"]), ("factor_neutral", fn)):
+        c.select("date", "ticker", score="comp").write_parquet(keep / f"{name}.parquet")
     shutil.rmtree(work, ignore_errors=True)
     p, c, i, k, f = out["production_top20"], out["challenger_top20"], out["index_minus"], out["control"], out["challenger_top20_fn"]
     print(f"honest test {out['window'][0]} → {out['window'][1]} ({out['sessions']} sessions, {out['minutes']} min)")
