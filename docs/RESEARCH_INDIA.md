@@ -261,3 +261,59 @@ These assume the future resembles 2011–2026.
 
 Every strategy can be replayed with any settings through `POST /v1/simulate/backtest`, or the Backtest tab on the website.
 
+## 7. Three parallel tracks: long-term, short-term, mixed — pre-registered (2026-12-04, before any run)
+
+*Arka: "I need better strategy… more short-term ideas in parallel to long-term ideas. Maintain at least 3 parallel
+strategies: long term, short-term and mixed."*
+
+Each track gets several candidates. The candidate that runs live is chosen by a rule set now. All candidates are
+reported. Same data, universe, simulator and costs as §3–§6 (point in time, failures included, 15 bps per side,
+decisions at a close and returns from the next session).
+
+**Short-term track** (holding about a week): rebalance every 5 sessions, top 20 in large+mid, production weights,
+trend overlay on, full rebalancing (signals decay fast). Candidates:
+
+| | candidate | score |
+|---|---|---|
+| S1 | 5-day model | the walk-forward model's 5-session forecast |
+| S2 | short model | mean z-score of the 5- and 21-session forecasts |
+| S3 | 1-week reversal | −(last 5 sessions' return) |
+| S4 | 1-week continuation | +(last 5 sessions' return) |
+| S5 | accumulation | z(delivery share vs its norm) + z(last 5 sessions' return) |
+| S6 | breakout | z(volume vs its 3-month norm) + z(position in the 1-month range) + z(price vs 50-day average) |
+| S7 | near the 52-week high | distance from the 52-week high (closest first) |
+
+**Long-term track** (holding about six months): 30 names, rebalance every 126 sessions, six start days across the
+cycle. Candidates:
+
+| | candidate | rule |
+|---|---|---|
+| L1 | momentum-30 | the current rule: equal weight, no overlay |
+| L2 | momentum-30 + trend | the same, at half gross when the market is below its 200-day trend |
+| L3 | low-volatility momentum | momentum-30 among the 200 most traded with 1-year volatility below that day's median |
+| L4 | momentum-30, risk-weighted | ½ equal + ½ inverse-volatility weights, 8% cap |
+| L5 | 63-day model, quarterly | the walk-forward 63-session forecast, top 30, rebalanced every 63 sessions, production weights |
+| L6 | 12-1 momentum-30 | 12-1 momentum among the 200 most traded, top 30, equal weight |
+
+**Mixed track** (monthly): rebalance every 21 sessions, top 20, production rules with partial trading. Candidates:
+
+| | candidate | score |
+|---|---|---|
+| M1 | India model | the live composite (§4) |
+| M2 | blend | ½ model + ½ momentum-30 score |
+
+**Selection rule.**
+- **Choose on the first half.** In each track, the candidate with the highest Sharpe ratio over 2011-01-03 → 2018-12-31 (cash at 0) is selected. Within 0.05 Sharpe, the one with lower turnover wins.
+- **Judge on the second half.** Its result over 2019-01-01 → today is the out-of-sample evidence for the choice. The other candidates' second halves are reported beside it, so nobody has to take the choice on trust.
+- **Short-term gate.** A short-term candidate must also have beaten the Nifty 500 over the first half. If none did, the short-term track holds cash and says so, rather than trading for the sake of it.
+
+**Combined book.** Equal thirds of capital in the three chosen sleeves. Reported with the correlation between sleeves,
+to show what running them in parallel adds.
+
+**Also reported:**
+- costs of 10, 15, 25 and 40 bps per side for the short-term winner, whose turnover will be high;
+- each track's calendar years and sub-periods.
+
+**Live.** Paper books `in_long`, `in_short`, `in_mixed` and `in_combo`, daily picks with reasons per track, the API's
+`/v1/picks/in?track=` and the website's track selector.
+
