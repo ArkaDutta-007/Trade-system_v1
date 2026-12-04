@@ -27,7 +27,11 @@ async function api(path, body) {
 }
 
 async function decryptSnapshot(token) {
-  const r = await fetch("data/snapshot.json.enc", { cache: "no-store" });
+  if (!window.isSecureContext || !window.crypto?.subtle)
+    throw new Error("This page must be opened over HTTPS to unlock: use https://" + location.host + "/ (padlock in the address bar).");
+  let r;
+  try { r = await fetch("data/snapshot.json.enc", { cache: "no-store" }); }
+  catch (e) { throw new Error("Couldn't download the snapshot (" + e.message + "). Check the connection and that the address starts with https://, then reload."); }
   if (!r.ok) throw new Error("no snapshot published yet");
   const b = await r.json();
   const d = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -43,9 +47,11 @@ async function decryptSnapshot(token) {
 
 async function unlock(token, apiBase) {
   S.token = token; S.api = apiBase;
+  let why = "";
   try { const m = await api("/v1/markets"); S.mode = "live"; S.cache.markets = m; return; }
-  catch (e) { if (String(e.message).includes("token")) throw new Error("The backend rejected this token."); }
-  S.snap = await decryptSnapshot(token); S.mode = "snapshot";
+  catch (e) { if (String(e.message).includes("token")) throw new Error("The backend rejected this token."); why = e.message; }
+  try { S.snap = await decryptSnapshot(token); S.mode = "snapshot"; }
+  catch (e) { throw new Error(e.message === "wrong token" ? "Wrong token." : `Live backend unreachable (${why}); snapshot: ${e.message}`); }
 }
 
 // ── data accessors (live or snapshot) ───────────────────────────────────────
