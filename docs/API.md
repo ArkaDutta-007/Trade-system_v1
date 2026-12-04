@@ -24,6 +24,7 @@ Copy `ops/client/tsclient.py` and the certificate to the device, then:
 ```bash
 export TS_API_URL=https://10.163.3.22:8765 TS_API_TOKEN=<token> TS_API_CERT=~/api_cert.pem
 python3 tsclient.py picks in --top 10                 # India book with reasons for each pick
+python3 tsclient.py picks in --track short            # the short-term track's book (also: long, mixed)
 python3 tsclient.py forecast us NVDA --narrative      # one ticker, plus a written explanation
 python3 tsclient.py forecast in RELIANCE --live       # plus a delayed live quote
 python3 tsclient.py simulate in --horizon 63          # Monte Carlo of today's India picks
@@ -40,6 +41,8 @@ python3 tsclient.py backtest us --model challenger --universe top300 --top-k 30
 | `GET /v1/markets` | each market's data date, model and universe size |
 | `GET /v1/status/{us\|in}` | horizon weights, market regime, honest-test evidence |
 | `GET /v1/picks/{market}?top=20&k=5` | today's book: a full forecast record (below) for each pick |
+| `GET /v1/picks/in?track=long\|short\|mixed` | one of the three parallel India strategies (RESEARCH_INDIA §7). Each record gains a `track` block: the rule, the name's weight and rank in that track, and the holding period |
+| `GET /v1/tracks/{market}` | the parallel strategies: each one's rule, today's holdings, why it was chosen, its honest results and the combined book |
 | `GET /v1/forecast/{market}/{ticker}` | the forecast record for any name in the model's universe. Add `?narrative=true` for a written explanation and `?live=true` for a delayed quote |
 | `GET /v1/search/{market}?q=` | tickers and company names matching `q` |
 | `POST /v1/simulate/portfolio` | Monte Carlo: `{"market", "holdings": {ticker: weight} or "picks", "horizon_days", "paths", "drift": "model"\|"historical"\|"zero"}` |
@@ -64,6 +67,7 @@ Indian tickers can be given with or without `.NS`.
 - **`context`**
   - US: headlines from the last 7 days.
   - India: liquidity segment, Nifty index membership, industry, delivery share, price-band locks.
+- **`tracks_holding`** (India): which of the long, short and mixed books hold the name today, and at what weight.
 - **`evidence`**: what the honest test (failed stocks included) says about this model, quoted on every record.
 - **`summary`**: the record in one paragraph.
 - **`narrative`** (optional): 150–220 words by qwen3.7-flash, written only from the record. It costs about $0.0003 and is cached per ticker per day.

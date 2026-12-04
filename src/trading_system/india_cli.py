@@ -106,10 +106,32 @@ def india_daily(config: str = CONFIG_OPT, retrain: bool = typer.Option(False)):
 
 @india_app.command("picks")
 def india_picks(config: str = CONFIG_OPT, top: int = typer.Option(20), universe: str = typer.Option("large+mid", help="large | large+mid | all"),
-                k: int = typer.Option(3, help="reasons per pick")):
+                k: int = typer.Option(3, help="reasons per pick"),
+                track: str = typer.Option(None, help="long | short | mixed | all: a §7 track's book instead of the model book")):
     """Today's India book with the main reasons for each name (from the API's reasoning layer)."""
     from .api.markets import Registry
     v = Registry(config).get("in")
+    if track:
+        trs = v.tracks()
+        for tr in (("long", "short", "mixed") if track == "all" else (track,)):
+            d = trs[tr]
+            rprint(f"\n🇮🇳 *{tr.upper()} track* · {d['code']} {d['strategy']} · holding {d['holding_period']} · {v.as_of}")
+            rprint(f"  rule: {d['rule']}")
+            if d.get("evidence"):
+                rprint(f"  _{d['evidence']['text']}_")
+            for r in v.picks(top, k, tr):
+                f = r["forecast"]
+                hz = {"short": "5", "long": "63", "mixed": "21"}[tr]
+                e = f["horizons"].get(hz, {})
+                er = f" · {hz}-day expected {e['exp_ret']:+.1%}" if e.get("exp_ret") is not None else ""
+                up = "; ".join(f"{d2['label'].split(' (')[0]} {d2['value_text']}" for d2 in r["drivers"]["pushing_up"][:k])
+                rprint(f"  {r['track']['rank_in_track']:>2}. *{r['ticker'].removesuffix('.NS')}* ₹{r['price']:,.0f} · {r['track']['weight']:.1%}"
+                       f" · {r.get('segment') or ''}{er} — {up}")
+        cb = next(iter(trs.values())).get("combined")
+        if cb:
+            rprint(f"\nCombined (equal thirds of {', '.join(cb['sleeves'])}, reset monthly): {cb['cagr']:+.1%}/yr, Sharpe {cb['sharpe']:.2f}, "
+                   f"worst drawdown {cb['maxdd']:.0%}; sleeve correlations {', '.join(f'{a} {c:.2f}' for a, c in cb['correlation'].items())}")
+        return
     rprint(f"🇮🇳 India picks · {v.as_of} · {v.model_name} · {'risk-on' if v.meta.get('regime_on', True) else 'risk-OFF: half gross'}")
     for i, r in enumerate(v.picks(top, k), 1):
         f = r["forecast"]

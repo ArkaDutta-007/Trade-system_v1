@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--json", action="store_true")
     sp = ap.add_subparsers(dest="cmd", required=True)
     a = sp.add_parser("picks"); a.add_argument("market", choices=["us", "in"]); a.add_argument("--top", type=int, default=20)
+    a.add_argument("--track", choices=["long", "short", "mixed"], help="India: one of the three parallel strategies")
     a = sp.add_parser("forecast"); a.add_argument("market", choices=["us", "in"]); a.add_argument("ticker")
     a.add_argument("--narrative", action="store_true"); a.add_argument("--live", action="store_true")
     a = sp.add_parser("search"); a.add_argument("market", choices=["us", "in"]); a.add_argument("q")
@@ -82,10 +83,12 @@ def main():
     if not args.token:
         sys.exit("set TS_API_TOKEN (or --token)")
     if args.cmd == "picks":
-        r = call(args, "GET", f"/v1/picks/{args.market}?top={args.top}")
+        r = call(args, "GET", f"/v1/picks/{args.market}?top={args.top}" + (f"&track={args.track}" if args.track else ""))
         if args.json:
             return print(json.dumps(r, indent=1))
         print(f"{args.market.upper()} picks · {r['as_of']} · {r['model']}\n")
+        if r.get("track"):
+            print(f"Rule: {r['track']['rule']}.\nHolding: {r['track']['holding_period']} · {r['track']['chosen_by']}\n")
         for i, p in enumerate(r["picks"], 1):
             show_pick(p, i)
         if r["evidence"].get("text"):

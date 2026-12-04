@@ -317,3 +317,54 @@ to show what running them in parallel adds.
 **Live.** Paper books `in_long`, `in_short`, `in_mixed` and `in_combo`, daily picks with reasons per track, the API's
 `/v1/picks/in?track=` and the website's track selector.
 
+
+### 7.1 Results (run 2026-12-04, `ops/research/india_tracks_2026_12.py` → `reports/alpha/india_tracks.json`)
+
+2011-01-03 → 2026-12-04, point in time, failed stocks included, 15 bps per side, cash at 0. Nifty 500 over the same
+window: +10.6%/yr, Sharpe 0.71, worst drawdown −38.3%; 2019 → today +13.2%/yr. "Excess" is over the Nifty 500 with a
+90% stationary-bootstrap interval.
+
+| | candidate | 2011–26 CAGR | Sharpe | worst DD | **2011–18 Sharpe** (choice) | 2011–18 CAGR | 2019–26 CAGR | 2019–26 excess [90%] | turnover/yr |
+|---|---|---|---|---|---|---|---|---|---|
+| S1 | 5-day model | +16.4% | 1.46 | −20.6% | 1.66 | +17.9% | +14.9% | +0.7% [−5.8, +7.5] | 46.7 |
+| **S2** | 5- and 21-day model | +16.7% | 1.48 | −20.3% | **1.70** | +18.3% | +15.1% | +0.9% [−5.8, +7.9] | 40.3 |
+| S3 | 1-week reversal | −5.1% | −0.27 | −64.5% | −0.41 | −7.1% | −3.1% | −15.8% [−22.5, −10.3] | 68.1 |
+| S4 | 1-week continuation | −2.1% | −0.06 | −46.9% | −0.24 | −4.6% | +0.5% | −12.1% [−21.0, −2.1] | 66.9 |
+| S5 | accumulation | +3.2% | 0.30 | −35.0% | 0.41 | +4.5% | +1.9% | −11.0% [−19.0, −3.0] | 62.1 |
+| S6 | breakout | +1.0% | 0.14 | −42.2% | −0.08 | −2.4% | +4.5% | −8.1% [−16.4, −0.1] | 48.8 |
+| S7 | near the 52-week high | +5.5% | 0.55 | −23.9% | 0.47 | +4.3% | +6.8% | −6.6% [−13.2, +2.5] | 28.3 |
+| L1 | momentum-30 | +19.3% | 1.00 | −36.6% | 0.88 | +14.8% | +23.9% | +9.9% [+3.8, +17.0] | 2.9 |
+| L2 | momentum-30 + trend | +16.1% | 1.03 | −28.5% | 0.96 | +13.0% | +19.2% | +5.3% [−1.7, +12.5] | 2.2 |
+| L3 | low-volatility momentum | +16.2% | 1.02 | −33.0% | 1.05 | +14.9% | +17.5% | +3.8% [−1.0, +9.9] | 2.4 |
+| L4 | momentum-30, risk-weighted | +18.9% | 1.02 | −34.5% | 0.91 | +14.7% | +23.2% | +9.2% [+3.4, +15.7] | 2.9 |
+| **L5** | 63-day model, quarterly | +13.3% | 1.16 | −27.9% | **1.26** | +11.6% | +15.1% | +1.1% [−5.5, +8.1] | 3.8 |
+| L6 | 12-1 momentum-30 | +16.8% | 0.83 | −49.1% | 0.70 | +12.3% | +21.5% | +8.4% [+0.9, +16.6] | 2.7 |
+| **M1** | India model | +13.4% | 1.41 | −17.4% | **1.54** | +12.9% | +13.8% | −0.4% [−7.1, +7.1] | 4.3 |
+| M2 | blend | +16.5% | 1.32 | −21.6% | 1.40 | +15.4% | +17.5% | +3.2% [−3.5, +11.6] | 3.3 |
+
+**The rule chose L5 (long), S2 (short) and M1 (mixed).** No tie-break was needed. These three now run live as
+`in_long`, `in_short` and `in_mixed`, with `in_combo` holding equal thirds.
+
+**What the second half says about the choice.**
+- **No chosen track beat the Nifty 500 by a margin the data can confirm after 2019.** L5 +1.1%, S2 +0.9%, M1 −0.4%; every interval spans zero. Their case rests on risk: Sharpe 1.2–1.5 against the index's 0.7, and drawdowns of −17% to −28% against −38%. They earn index-like returns with a smaller fall.
+- **The Sharpe rule passed over the highest-returning long strategy.** Momentum-30 (L1) was the only long candidate whose post-2019 excess is clearly positive (+9.9%, interval +3.8 to +17.0). Its 2011–18 Sharpe (0.88) was the lowest of the momentum variants, because it is fully invested through crashes (worst drawdown −36.6%). Choosing L1 now would be a choice made with the second half in view, so the rule's pick stands. L1 keeps its own paper book (`in_mom30`, running since 2026-12-04). Arka can override the long track by writing `{"long": "L1"}` to `data/gold/india/track_overrides.json`; the API and site then label it "Arka's override".
+- **Simple short-term price rules do not work in India after costs.** Reversal, continuation, accumulation, breakout and 52-week-high all lost to the index in both halves; S3–S6 lost money outright at 50–70 round trips a year. Only the model's 5- and 21-day forecasts cleared the gate.
+- **The short-term track lives or dies on costs.** S2 at 10 / 15 / 25 / 40 bps per side: +19.1% / +16.7% / +12.1% / +5.5% a year. Above roughly 25 bps it falls behind the index (+10.6%). Retail delivery trades in India pay STT, exchange and stamp charges of about 12–15 bps a side before spread and slippage, so the 15 bps assumption is not generous.
+
+**Running three tracks diversifies less than it sounds.**
+- Combined thirds: +14.5%/yr, Sharpe 1.38, worst drawdown −20.9%; 2019 → today +14.7% (excess +0.5%, interval −5.7 to +7.1).
+- The sleeves' daily returns are correlated 0.88 (L5–S2), 0.97 (L5–M1) and 0.91 (S2–M1). All three are the same model at different horizons, and today's books share most of their top names.
+- **Swapping in momentum would not change that much.** Momentum-30's correlations with the model sleeves are 0.84–0.88, because every long-only Indian equity book moves mostly with the market.
+
+**Not pre-registered: every one-per-track combination** (in the JSON as `post_hoc_combinations`; none is chosen from it).
+
+| combination | CAGR | Sharpe | worst DD | 2019–26 | highest sleeve correlation |
+|---|---|---|---|---|---|
+| L5 + S2 + M1 (the rule's) | +14.5% | 1.38 | −20.9% | +14.7% | 0.97 |
+| L2 + S2 + M1 | +15.5% | 1.32 | −19.4% | +16.2% | 0.91 |
+| L1 + S2 + M1 | +16.6% | 1.29 | −22.9% | +17.8% | 0.91 |
+| L1 + S2 + M2 | +17.6% | 1.27 | −23.4% | +19.0% | 0.93 |
+
+**Weekly.** `ops/weekly_retrain.sh` re-runs the script on the refreshed walk-forward scores. The rule may change a
+track's pick only if the extended 2011–18 scores change the ranking; any change shows in the weekly diff and the API's
+`chosen_by` field.

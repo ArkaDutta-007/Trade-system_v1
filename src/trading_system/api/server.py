@@ -7,7 +7,8 @@ Interactive docs: ``/docs``. Read-only research service: it never places or chan
   GET  /v1/health                         liveness (no token)
   GET  /v1/markets                        markets, data dates, model names
   GET  /v1/status/{market}                freshness, honest-test summary, book size, regime
-  GET  /v1/picks/{market}?top=&k=         today's book with full reasoning per pick
+  GET  /v1/picks/{market}?top=&k=&track=  today's book (or a long/short/mixed track's) with full reasoning per pick
+  GET  /v1/tracks/{market}                the parallel strategies: rules, holdings, evidence
   GET  /v1/forecast/{market}/{ticker}     per-ticker forecast with reasoning (any name in the model's universe)
        ?narrative=true                    + a short written explanation by a language model, from that record only
        ?live=true                         + a delayed live quote and the move since the close the forecast used
@@ -141,10 +142,26 @@ def status(market: str):
 
 
 @app.get("/v1/picks/{market}", dependencies=[Depends(auth)])
-def picks(market: str, top: int = Query(20, ge=1, le=60), k: int = Query(5, ge=1, le=12)):
+def picks(market: str, top: int = Query(20, ge=1, le=60), k: int = Query(5, ge=1, le=12),
+          track: Literal["long", "short", "mixed"] | None = Query(None, description="India only: a §7 track's book instead of the model book")):
     v = view(market)
+    if track is not None:
+        tr = v.tracks()
+        if track not in tr:
+            raise HTTPException(404, f"no {track} track for {market}")
+        d = tr[track]
+        return {"market": market, "as_of": str(v.as_of), "model": f"{track}-term track: {d['code']} {d['strategy']}" if track != "mixed"
+                else f"mixed track: {d['code']} {d['strategy']}", "regime": v.meta, "track": {k2: d[k2] for k2 in d if k2 != "holdings"},
+                "evidence": {"text": (d["evidence"] or {}).get("text", "")}, "picks": v.picks(top, k, track)}
     return {"market": market, "as_of": str(v.as_of), "model": v.model_name, "regime": v.meta, "evidence": v.evidence,
             "picks": v.picks(top, k)}
+
+
+@app.get("/v1/tracks/{market}", dependencies=[Depends(auth)])
+def tracks(market: str):
+    """The parallel strategies (India: long-term, short-term, mixed): rule, today's holdings and honest evidence."""
+    v = view(market)
+    return {"market": market, "as_of": str(v.as_of), "tracks": v.tracks()}
 
 
 @app.get("/v1/forecast/{market}/{ticker}", dependencies=[Depends(auth)])

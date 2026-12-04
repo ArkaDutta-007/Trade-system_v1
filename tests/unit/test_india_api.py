@@ -125,3 +125,33 @@ def test_api_requires_the_token(tmp_path, monkeypatch):
     assert c.get("/v1/status/xx", headers={"Authorization": "Bearer s3cret"}).status_code == 404
     tok.write_text("")
     assert c.get("/v1/markets", headers={"Authorization": "Bearer "}).status_code == 401   # no token configured: nobody gets in
+
+
+def test_every_track_candidate_has_a_rule_and_a_holding_period():
+    assert set(I.TRACK_RULE) == set(I.CANDIDATES)
+    assert I.track_hold("S2").startswith("about a week") and "63" in I.track_hold("L5") and "126" in I.track_hold("L1")
+    assert I.track_hold(None) == "none (cash)"
+
+
+def test_short_track_score_is_the_mean_of_standardised_5_and_21_day_forecasts(monkeypatch):
+    monkeypatch.setattr(I, "live_model", lambda cfg: "base")
+    d = date(2024, 1, 2)
+    pw = pl.DataFrame({"date": [d] * 4, "ticker": list("ABCD"), "liq_rank": [1, 2, 3, 4]})
+    wf = pl.DataFrame({"date": [d] * 8, "ticker": list("ABCD") * 2, "horizon": [5] * 4 + [21] * 4,
+                       "score": [1.0, 2.0, 3.0, 4.0, 40.0, 30.0, 20.0, 10.0]})
+    sc, scfg, uni = I.candidate(None, "S2", pw, wf)
+    assert uni == "large+mid" and scfg.rebalance == 5 and scfg.top_k == 20
+    assert np.allclose(sc.sort("ticker")["score"].to_numpy(), 0.0, atol=1e-6)      # opposite rankings cancel
+
+
+def test_combined_book_resets_to_thirds_each_month():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("tracks", Path(__file__).parents[2] / "ops/research/india_tracks_2026_12.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    dates = [date(2024, 1, 30), date(2024, 1, 31), date(2024, 2, 1)]
+    a, b, c = np.array([0.10, 0.0, 0.03]), np.zeros(3), np.zeros(3)
+    out = m.combo([a, b, c], dates)
+    assert np.isclose(out[0], 0.10 / 3)
+    assert np.isclose(out[2], 0.01)                                                   # back to a third on Feb 1

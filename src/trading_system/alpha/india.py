@@ -341,6 +341,148 @@ def strategy(cfg, name: str, pw: pl.DataFrame | None = None) -> tuple[pl.DataFra
     raise KeyError(name)
 
 
+# ── three parallel tracks (RESEARCH_INDIA §7, pre-registered) ─────────────────
+SHORT_OFFSETS = (0, 1, 2, 3, 4)
+CANDIDATES = {
+    "S1": ("short", "5-day model forecast"), "S2": ("short", "5- and 21-day model forecasts"),
+    "S3": ("short", "1-week reversal"), "S4": ("short", "1-week continuation"), "S5": ("short", "accumulation: delivery up + price up"),
+    "S6": ("short", "breakout: volume, range position, 50-day trend"), "S7": ("short", "near the 52-week high"),
+    "L1": ("long", "momentum-30"), "L2": ("long", "momentum-30 + trend overlay"), "L3": ("long", "low-volatility momentum-30"),
+    "L4": ("long", "momentum-30, risk-weighted"), "L5": ("long", "63-day model, quarterly"), "L6": ("long", "12-1 momentum-30"),
+    "M1": ("mixed", "India model, monthly"), "M2": ("mixed", "blend: model + momentum-30, monthly"),
+}
+
+_W = "½ equal + ½ inverse-volatility weights, 8% cap per name, half gross while the Nifty 500 is below its 200-day average"
+_EW = "equal weight, fully invested whatever the market trend"
+TRACK_RULE = {
+    "S1": f"the 20 large+mid names with the highest 5-session model forecast (ranked after dividing by volatility^0.5); {_W}; rebuilt every 5 sessions",
+    "S2": f"the 20 large+mid names with the highest average of the 5- and 21-session model forecasts, each standardised across stocks "
+          f"(ranked after dividing by volatility^0.5); {_W}; rebuilt every 5 sessions",
+    "S3": f"the 20 large+mid names that fell most over the last 5 sessions; {_W}; rebuilt every 5 sessions",
+    "S4": f"the 20 large+mid names that rose most over the last 5 sessions; {_W}; rebuilt every 5 sessions",
+    "S5": f"the 20 large+mid names with delivery share above normal and a rising price over 5 sessions; {_W}; rebuilt every 5 sessions",
+    "S6": f"the 20 large+mid names with a volume surge, a close near the top of the month's range and price above the 50-day average; {_W}; rebuilt every 5 sessions",
+    "S7": f"the 20 large+mid names closest to their 52-week high; {_W}; rebuilt every 5 sessions",
+    "L1": f"the 30 names among the 200 most traded with the best 6- and 12-month risk-adjusted returns (momentum-30); {_EW}; held 126 sessions",
+    "L2": "momentum-30 (30 names, equal weight, held 126 sessions), at half gross while the Nifty 500 is below its 200-day average",
+    "L3": f"momentum-30 restricted to names with 1-year volatility below the median of the 200 most traded; {_EW}; held 126 sessions",
+    "L4": "momentum-30 with ½ equal + ½ inverse-volatility weights, 8% cap; held 126 sessions",
+    "L5": f"the 30 large+mid names with the highest 63-session model forecast (ranked after dividing by volatility^0.5); {_W}; rebuilt every 63 sessions (quarterly)",
+    "L6": f"the 30 names among the 200 most traded with the best 12-month return excluding the last month; {_EW}; held 126 sessions",
+    "M1": f"the production India book: the 20 large+mid names with the highest combined 5/21/63-session model forecast "
+          f"(ranked after dividing by volatility^0.5); {_W}; checked at each month's first session, trading part of the way to target",
+    "M2": f"the production book rules on a 50/50 blend of the model forecast and the momentum-30 score; {_W}; monthly, partial trading",
+}
+def track_hold(code: str | None) -> str:
+    if not code:
+        return "none (cash)"
+    return {"S": "about a week (5 sessions)", "M": "about a month"}.get(code[0]) or \
+        ("about a quarter (63 sessions)" if code == "L5" else "about six months (126 sessions)")
+
+
+def _z(c: str) -> pl.Expr:
+    x = pl.when(pl.col(c).is_finite()).then(pl.col(c))
+    return ((x - x.mean().over("date")) / (x.std().over("date") + 1e-9)).clip(-3, 3)
+
+
+def candidate(cfg, code: str, pw: pl.DataFrame | None = None, wf: pl.DataFrame | None = None) -> tuple[pl.DataFrame, sim.SimConfig, str]:
+    """``(scores, SimConfig, universe)`` for a §7 candidate. ``wf``: walk-forward model scores (``date, ticker,
+    horizon, score``); in live use pass today's model scores in the same shape."""
+    pw = pw if pw is not None else load_panel(cfg)
+    lm = live_model(cfg)
+    if wf is None and code in ("S1", "S2", "L5"):
+        wf = pl.read_parquet(root(cfg) / f"wf_{lm}.parquet")
+    short = sim.SimConfig(top_k=20, rebalance=5, offsets=SHORT_OFFSETS, cost_bps=COST_BPS, trade_rate=1.0, regime_overlay=True)
+    long_ew = sim.SimConfig(top_k=30, rebalance=126, offsets=MOM30_OFFSETS, cost_bps=COST_BPS, trade_rate=1.0, regime_overlay=False,
+                            book=replace(EW_BOOK, top_k=30))
+    f = lambda h: wf.filter(pl.col("horizon") == h).select("date", "ticker", pl.col("score").alias(f"s{h}"))
+    sel = lambda e: pw.select("date", "ticker", score=e).drop_nulls("score")
+    if code == "S1":
+        return f(5).rename({"s5": "score"}), short, "large+mid"
+    if code == "S2":
+        j = f(5).join(f(21), on=["date", "ticker"])
+        return j.select("date", "ticker", score=(_z("s5") + _z("s21")) / 2).drop_nulls("score"), short, "large+mid"
+    if code == "S3":
+        return sel(-pl.col("ret_5").cast(pl.Float64)), short, "large+mid"
+    if code == "S4":
+        return sel(pl.col("ret_5").cast(pl.Float64)), short, "large+mid"
+    if code == "S5":
+        return sel(_z("deliv_chg") + _z("ret_5")), short, "large+mid"
+    if code == "S6":
+        return sel(_z("vol_ratio_5_63") + _z("range_pos_21") + _z("sma_gap_50")), short, "large+mid"
+    if code == "S7":
+        return sel(pl.col("dist_52w_high").cast(pl.Float64)), short, "large+mid"
+    if code == "L1":
+        return mom30(pw), long_ew, "top200"
+    if code == "L2":
+        return mom30(pw), replace(long_ew, regime_overlay=True), "top200"
+    if code == "L3":
+        lv = (pw.filter(pl.col("liq_rank") <= 200).with_columns(m=pl.col("vol_252").median().over("date"))
+                .filter(pl.col("vol_252") < pl.col("m")).select("date", "ticker"))
+        return mom30(pw).join(lv, on=["date", "ticker"], how="semi"), long_ew, "top200"
+    if code == "L4":
+        return mom30(pw), replace(long_ew, book=BookConfig(min_price=0.0, min_dollar_volume=0.0, max_per_sector=1000, top_k=30,
+                                                          inv_vol_blend=0.5, max_weight=0.08, vol_target=None)), "top200"
+    if code == "L5":
+        return (f(63).rename({"s63": "score"}),
+                sim.SimConfig(top_k=30, rebalance=63, offsets=(0, 21, 42), cost_bps=COST_BPS, trade_rate=1.0, regime_overlay=True), "large+mid")
+    if code == "L6":
+        u = pw.filter(pl.col("liq_rank") <= 200).select("date", "ticker", score=pl.col("mom_12_1").cast(pl.Float64)).drop_nulls("score")
+        return u, long_ew, "top200"
+    if code == "M1":
+        return strategy(cfg, "model", pw)
+    if code == "M2":
+        return strategy(cfg, "blend", pw)
+    raise KeyError(code)
+
+
+def tracks(cfg) -> dict:
+    """The live choice per track from the last §7 run (reports/alpha/india_tracks.json); defaults until it exists."""
+    p = cfg.path("reports") / "alpha" / "india_tracks.json"
+    if p.exists():
+        return json.loads(p.read_text()).get("chosen", {})
+    return {"long": "L1", "short": None, "mixed": "M1"}
+
+
+TRACK_OVERRIDE = "track_overrides.json"          # data/gold/india/: {"long": "L1"} replaces the rule's pick (Arka's call)
+
+
+def live_tracks(cfg) -> dict:
+    """Track → candidate code actually run live: the §7 rule's choice, unless overridden by Arka."""
+    t = dict(tracks(cfg))
+    p = root(cfg) / TRACK_OVERRIDE
+    if p.exists():
+        t.update(json.loads(p.read_text()))
+    return t
+
+
+def track_targets(cfg, code: str | None, pw_last: pl.DataFrame, xs: pl.DataFrame, meta: dict) -> pl.DataFrame:
+    """Today's target weights (``ticker, target_weight, rule_score``) for a §7 candidate, on today's live scores."""
+    if code is None:
+        return pl.DataFrame(schema={"ticker": pl.Utf8, "target_weight": pl.Float64, "rule_score": pl.Float64})
+    if code == "M1":
+        return targets(xs, meta).select("ticker", "target_weight", rule_score=pl.col("composite"))
+    if code == "M2":
+        sx = today_scores(xs, pw_last)
+        return targets(sx.with_columns(composite=pl.col("blend")), meta).select("ticker", "target_weight", rule_score=pl.col("blend"))
+    lm = live_model(cfg)
+    d = pw_last["date"].max()
+    wf_today = pl.concat([xs.select("ticker", score=pl.col(f"score_{h}_{lm}")).with_columns(date=pl.lit(d), horizon=pl.lit(h, dtype=pl.Int32))
+                          for h in H if f"score_{h}_{lm}" in xs.columns]).select("date", "ticker", "horizon", "score")
+    sc, scfg, uni = candidate(cfg, code, pw_last, wf_today)
+    sc = sc.filter(pl.col("date") == d)
+    if uni != "top200":
+        sc = sc.join(universe_rows(pw_last, uni), on=["date", "ticker"], how="semi")
+    u = sc.join(pw_last.select("ticker", "vol_63", "close"), on="ticker").drop_nulls(["score", "vol_63"]).sort("ticker")
+    if u.height == 0:
+        return pl.DataFrame(schema={"ticker": pl.Utf8, "target_weight": pl.Float64, "rule_score": pl.Float64})
+    bk = replace(scfg.book, top_k=scfg.top_k)
+    w = target_weights(u["score"].to_numpy(), {"dvol": (u["vol_63"] / 252 ** 0.5).to_numpy()}, bk,
+                       regime_on=meta["regime_on"] or not scfg.regime_overlay)
+    return u.with_columns(target_weight=pl.Series(w), rule_score=pl.col("score")).filter(pl.col("target_weight") > 0) \
+            .select("ticker", "target_weight", "rule_score").sort("target_weight", descending=True)
+
+
 def universe_rows(pw: pl.DataFrame, universe: str) -> pl.DataFrame:
     cut = {"large": LARGE_CUT, "top200": 200, "large+mid": MID_CUT, "all": TOP}[universe]
     return pw.filter(pl.col("liq_rank") <= cut, pl.col("close") >= MIN_PRICE_INR).select("date", "ticker")
@@ -558,8 +700,10 @@ def books_dir() -> Path:
 BOOKS = {"in_top20": "top-20 India model book (large+mid, production rules)", "in_ew250": "equal-weight large+mid universe (control)",
          "in_nifty50": "Nifty 50 ETF (NIFTYBEES)",
          "in_mom30": "momentum-30 rule (30 names, equal weight, rebalanced every 126 sessions)",
-         "in_blend": "50/50 model + momentum blend, top-20 production rules (post hoc: on trial)"}
+         "in_blend": "50/50 model + momentum blend, top-20 production rules (post hoc: on trial)",
+         "in_long": "LONG-TERM track (RESEARCH_INDIA §7)", "in_short": "SHORT-TERM track (§7)", "in_mixed": "MIXED track (§7)"}
 REBALANCE_EVERY = {"in_mom30": 126}             # other books: the first session of each month
+TRACK_BOOKS = {"in_long": "long", "in_short": "short", "in_mixed": "mixed"}
 
 
 def _load_book(name: str) -> dict:
@@ -591,13 +735,24 @@ def run_books(cfg, xs: pl.DataFrame, meta: dict, prices: pl.DataFrame, pw_last: 
           "in_nifty50": {"NIFTYBEES.NS": 1.0},
           "in_mom30": {t: 1 / len(top30) for t in top30} if top30 else {},
           "in_blend": {r["ticker"]: r["target_weight"] for r in targets(sx.with_columns(composite=pl.col("blend")), meta).iter_rows(named=True)}}
+    lt = live_tracks(cfg)
+    every = dict(REBALANCE_EVERY)
+    for book, track in TRACK_BOOKS.items():
+        code = lt.get(track)
+        tt = track_targets(cfg, code, pw_last, xs, meta) if pw_last is not None else None
+        tg[book] = dict(tt.select("ticker", "target_weight").iter_rows()) if tt is not None and tt.height else {}
+        if code:
+            every[book] = {"S": 5, "L": 126 if code != "L5" else 63}.get(code[0])
+            if every[book] is None:
+                every.pop(book)
+        BOOKS[book] = f"{track.upper()} track: {code} {CANDIDATES[code][1]}" if code else f"{track.upper()} track: cash (no candidate qualified)"
     lines = []
     for name in BOOKS:
         b = _load_book(name)
         eq = b["cash"] + sum(q * p.get(t, b.get("last_px", {}).get(t, 0.0)) for t, q in b["holdings"].items())
-        if name in REBALANCE_EVERY:
-            lt = b["trades"][-1]["date"] if b["trades"] else None
-            month_start = lt is None or sum(1 for e in b["equity_log"] if e["date"] > lt) >= REBALANCE_EVERY[name]
+        if name in every:
+            last_trade = b["trades"][-1]["date"] if b["trades"] else None
+            month_start = last_trade is None or sum(1 for e in b["equity_log"] if e["date"] > last_trade) >= every[name]
         else:
             month_start = not b["equity_log"] or b["equity_log"][-1]["date"][:7] != str(last)[:7]
         if (b["created"] is None or month_start) and tg[name]:
@@ -605,7 +760,8 @@ def run_books(cfg, xs: pl.DataFrame, meta: dict, prices: pl.DataFrame, pw_last: 
             names = sorted(set(cur) | set(tg[name]))
             cw = np.array([cur.get(t, 0.0) for t in names])
             tw = np.array([tg[name].get(t, 0.0) for t in names])
-            nw = tw if (b["created"] is None or name not in ("in_top20", "in_blend")) else partial_rebalance(cw, tw, BookConfig())
+            nw = tw if (b["created"] is None or name not in ("in_top20", "in_blend") and not (name == "in_mixed" and lt.get("mixed") in ("M1", "M2"))) \
+                else partial_rebalance(cw, tw, BookConfig())
             tv = float(np.abs(nw - cw).sum())
             eq -= eq * tv * COST_BPS / 1e4
             b["holdings"] = {t: float(nw[i] * eq / p[t]) for i, t in enumerate(names) if nw[i] > 1e-6 and p.get(t)}
@@ -621,7 +777,39 @@ def run_books(cfg, xs: pl.DataFrame, meta: dict, prices: pl.DataFrame, pw_last: 
         _save_book(b)
         e0 = b["equity_log"][0]["equity"]
         lines.append(f"{name:<11} ₹{eq:>12,.0f}  {eq / e0 - 1:+6.1%} since {b['created']}  ({len(b['holdings'])} names) — {BOOKS[name]}")
+    lines.append(_combo(last))
     return lines
+
+
+def _combo(last) -> str:
+    """in_combo: equal thirds of the three track books, drifting with them, reset to thirds each month."""
+    c = _load_book("in_combo")
+    eqs = {}
+    for book in TRACK_BOOKS:
+        lg = _load_book(book)["equity_log"]
+        if lg:
+            eqs[book] = lg[-1]["equity"]
+    if len(eqs) < len(TRACK_BOOKS):
+        return "in_combo    waiting for all three track books"
+    st = c.get("state")
+    if st is None:
+        c.update(created=str(last), state={"w": {k: 1 / 3 for k in eqs}, "ref": eqs, "equity": 1_000_000.0})
+        st = c["state"]
+    else:
+        g = {k: eqs[k] / st["ref"][k] - 1 for k in eqs}
+        r = sum(st["w"][k] * g[k] for k in eqs)
+        st["equity"] *= 1 + r
+        st["w"] = {k: st["w"][k] * (1 + g[k]) / (1 + r) for k in eqs}
+        if c["equity_log"] and c["equity_log"][-1]["date"][:7] != str(last)[:7]:
+            st["w"] = {k: 1 / 3 for k in eqs}
+        st["ref"] = eqs
+    if c["equity_log"] and c["equity_log"][-1]["date"] == str(last):
+        c["equity_log"][-1]["equity"] = round(st["equity"], 2)
+    else:
+        c["equity_log"].append({"date": str(last), "equity": round(st["equity"], 2)})
+    _save_book(c)
+    e0 = c["equity_log"][0]["equity"]
+    return f"in_combo    ₹{st['equity']:>12,.0f}  {st['equity'] / e0 - 1:+6.1%} since {c['created']}  — equal thirds of the three tracks, reset monthly"
 
 
 def daily(cfg, retrain: bool = False, progress=print) -> dict:

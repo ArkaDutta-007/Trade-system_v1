@@ -4,7 +4,7 @@
 "use strict";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const S = { token: null, api: null, mode: null, market: "us", snap: null, cache: {} };
+const S = { token: null, api: null, mode: null, market: "us", track: "", snap: null, cache: {} };
 const pct = (x, d = 1) => x == null || isNaN(x) ? "–" : (x >= 0 ? "+" : "") + (100 * x).toFixed(d) + "%";
 const pct0 = (x) => x == null || isNaN(x) ? "–" : (100 * x).toFixed(0) + "%";
 const cls = (x) => x == null ? "" : x >= 0 ? "pos" : "neg";
@@ -50,8 +50,13 @@ async function unlock(token, apiBase) {
 
 // ── data accessors (live or snapshot) ───────────────────────────────────────
 async function getPicks() {
-  if (S.mode === "live") return S.cache["p" + S.market] ||= await api(`/v1/picks/${S.market}?top=20&k=6`);
-  const m = S.snap.markets[S.market]; return { ...m, picks: m.picks };
+  const tr = S.market === "in" ? S.track : "";
+  if (S.mode === "live") return S.cache["p" + S.market + tr] ||= await api(`/v1/picks/${S.market}?top=${tr ? 30 : 20}&k=6${tr ? "&track=" + tr : ""}`);
+  const m = S.snap.markets[S.market];
+  if (tr) { const t = (m.tracks || {})[tr]; if (!t) throw new Error("this snapshot has no track books yet");
+    return { ...m, model: `${tr}-term track: ${t.track.code} ${t.track.strategy}`.replace("mixed-term", "mixed"), track: t.track,
+             evidence: { text: (t.track.evidence || {}).text || "" }, picks: t.picks }; }
+  return { ...m, picks: m.picks };
 }
 async function getForecast(t, opts = {}) {
   if (S.mode === "live") {
@@ -92,12 +97,17 @@ async function renderPicks() {
     const r = await getPicks();
     const reg = r.regime || {};
     $("#statusLine").textContent = `${r.model} · data through ${r.as_of} · ${reg.regime_on === false ? "risk-OFF: market below its 200-day trend, half gross" : "risk-on"}`;
+    $("#trackBar").hidden = S.market !== "in";
+    const t = r.track; const hz = t ? { S: "5", L: "63", M: "21" }[(t.code || "M")[0]] : "21";
+    $("#trackInfo").innerHTML = t ? `<div class="card trackcard"><b>${esc(t.code || "cash")} · ${esc(t.strategy)}</b> <small>· holding ${esc(t.holding_period)} · ${esc(t.chosen_by)}</small>
+      <p>${esc(t.rule)}.</p>${t.combined ? `<p class="hint">Run together (equal thirds of ${esc(t.combined.sleeves.join(", "))}, reset monthly): ${pct(t.combined.cagr)}/yr since 2011,
+      Sharpe ${t.combined.sharpe.toFixed(2)}, worst drawdown ${pct(t.combined.maxdd, 0)}. The three sleeves' daily returns are ${Object.values(t.combined.correlation).map((c) => c.toFixed(2)).join(" / ")} correlated, so running them together diversifies little.</p>` : ""}</div>` : "";
     el.innerHTML = r.picks.map((p) => {
-      const e = p.forecast.horizons["21"] || {};
+      const e = p.forecast.horizons[hz] || {}; const w = p.track ? p.track.weight : p.book.weight;
       return `<article class="card pick" data-t="${esc(p.ticker)}">
         <div class="hd"><span class="tk">${esc(p.ticker.replace(".NS", ""))}</span><span class="nm">${esc(p.name || p.sector || "")}</span></div>
-        <div class="kpis"><div><small>weight</small><b>${(100 * p.book.weight).toFixed(1)}%</b></div>
-          <div><small>21-day E[r]</small><b class="${cls(e.exp_ret)}">${pct(e.exp_ret)}</b></div>
+        <div class="kpis"><div><small>weight</small><b>${(100 * w).toFixed(1)}%</b></div>
+          <div><small>${hz}-day E[r]</small><b class="${cls(e.exp_ret)}">${pct(e.exp_ret)}</b></div>
           <div><small>80% band</small><b>${pct(e.q10, 0)} … ${pct(e.q90, 0)}</b></div>
           <div><small>rank</small><b>${ord(p.forecast.percentile)} pct</b></div></div>
         <div class="chips">${p.drivers.pushing_up.slice(0, 3).map((d) => `<span class="chip up">${esc(d.label)}: ${esc(d.value_text)}</span>`).join("")}
@@ -249,6 +259,8 @@ async function start(token, apiBase, remember) {
 $("#loginForm").addEventListener("submit", (e) => { e.preventDefault(); start($("#tok").value.trim(), $("#api").value.trim(), $("#remember").checked); });
 $("#lock").addEventListener("click", () => { store.del("ts_token"); location.reload(); });
 $$(".mk").forEach((b) => b.addEventListener("click", () => setMarket(b.dataset.m)));
+$$(".trk").forEach((b) => b.addEventListener("click", () => {
+  S.track = b.dataset.tr; $$(".trk").forEach((x) => x.classList.toggle("on", x === b)); renderPicks(); }));
 $$(".tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.t)));
 $("#searchForm").addEventListener("submit", async (e) => {
   e.preventDefault(); const q = $("#q").value.trim(); if (!q) return;

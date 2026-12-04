@@ -84,6 +84,7 @@ class View:
                 "book_size": self.book.height, "regime": "risk-on" if self.meta.get("regime_on", True) else "risk-off (market below its 200-day trend: half gross)"}
         if not in_book:
             book["why_not"] = self._why_not(r)
+        tracks = {tr: {"code": d["code"], "weight": float(d["weights"][t])} for tr, d in self.extras.get("tracks", {}).items() if t in d["weights"]}
         out = {"ticker": t, "market": self.market, "as_of": str(self.as_of), "model": self.model_name,
                "name": r.get("name"), "sector": r.get("industry") or r.get("sector"), "segment": r.get("segment"),
                "price": _f(r.get("price")), "currency": self.currency,
@@ -95,6 +96,8 @@ class View:
                         "liquidity_rank": _i(r.get("liq_rank"))},
                "book": book, "second_opinions": self.extras.get("opinions", lambda t: {})(t),
                "context": self.extras.get("context", lambda t: {})(t), "evidence": self.evidence}
+        if "tracks" in self.extras:
+            out["tracks_holding"] = tracks
         out["summary"] = X.summary(out, self.currency)
         out["caveats"] = self.evidence.get("caveats", [])
         return out
@@ -106,9 +109,26 @@ class View:
             return "outside the large+mid universe the India book holds (liquidity rank > 250)"
         return "near the top, but another name ranked higher once ranks are divided by volatility, or it failed a gate (price, liquidity, volatility)"
 
-    def picks(self, top: int = 20, k: int = 5, universe: str | None = None) -> list[dict]:
-        b = self.book.sort("target_weight", descending=True).head(top)
-        return [self.forecast(t, k) for t in b["ticker"].to_list()]
+    def picks(self, top: int = 20, k: int = 5, track: str | None = None) -> list[dict]:
+        if track is None:
+            b = self.book.sort("target_weight", descending=True).head(top)
+            return [self.forecast(t, k) for t in b["ticker"].to_list()]
+        d = self.extras.get("tracks", {})[track]          # KeyError → unknown track
+        out = []
+        for i, (t, w) in enumerate(sorted(d["weights"].items(), key=lambda x: -x[1])[:top], 1):
+            if self.resolve(t) is None:
+                continue
+            rec = self.forecast(t, k)
+            rec["track"] = {"track": track, "code": d["code"], "strategy": d["strategy"], "weight": w, "rank_in_track": i,
+                            "rule": d["rule"], "holding_period": d["holding_period"]}
+            rec["summary"] = (f"{track.upper()}-TERM track ({d['code']}, {d['strategy']}): #{i} at {w:.1%}. " if track != "mixed"
+                              else f"MIXED track ({d['code']}, {d['strategy']}): #{i} at {w:.1%}. ") + rec["summary"]
+            out.append(rec)
+        return out
+
+    def tracks(self) -> dict:
+        return {tr: {k: v for k, v in d.items() if k != "weights"} | {"holdings": [{"ticker": t, "weight": w} for t, w in
+                sorted(d["weights"].items(), key=lambda x: -x[1])]} for tr, d in self.extras.get("tracks", {}).items()}
 
     def search(self, q: str, limit: int = 20) -> list[dict]:
         q = q.strip().upper()
@@ -261,6 +281,7 @@ class Registry:
         sl = pl.scan_parquet(I.root(cfg) / "panel.parquet").filter(pl.col("date") == pw_last).collect()
         xs, meta = I.cross_section(cfg, sl)
         lm = meta["live_model"]
+        tracks = _tracks_in(cfg, sl, xs, meta)
         models = I.load_models(cfg, lm)
         cal = I.calibrator(cfg, lm)
         weights = cal.skill_weights(I.H) if cal.horizons else {h: 1 / len(I.H) for h in I.H}
@@ -297,7 +318,42 @@ class Registry:
                     "upper_band_locks_1m": _f(r.get("lock_up_21"))}
 
         return View("in", pw_last, xs, feats, Xm[idx], raw[idx], models, {int(h): float(w) for h, w in weights.items()}, sd, book,
-                    meta, _honest_in(cfg), f"India point-in-time model ({lm})", "₹", {"opinions": opinions, "context": context})
+                    meta, _honest_in(cfg), f"India point-in-time model ({lm})", "₹", {"opinions": opinions, "context": context, "tracks": tracks})
+
+
+def _tracks_in(cfg, sl: pl.DataFrame, xs: pl.DataFrame, meta: dict) -> dict:
+    """The three parallel India tracks (RESEARCH_INDIA §7): today's holdings, the rule, and the honest evidence for each."""
+    from ..alpha import india as I
+    rp = cfg.path("reports") / "alpha" / "india_tracks.json"
+    res = json.loads(rp.read_text()) if rp.exists() else {}
+    rule_pick = res.get("chosen", {})
+    out = {}
+    for tr, code in I.live_tracks(cfg).items():
+        b = I.track_targets(cfg, code, sl, xs, meta)
+        c = res.get("candidates", {}).get(code, {}) if code else {}
+        ev = None
+        if c:
+            f, s2 = c["full"], c["second_half"]
+            ev = {"full": {k: f[k] for k in ("cagr", "sharpe", "maxdd")}, "turnover_per_year": c.get("turnover_per_year"),
+                  "2019_on": {"cagr": s2["cagr"], "nifty500": s2["nifty500"], "excess": s2["vs_nifty500"]["excess"],
+                              "ci90": [s2["vs_nifty500"]["lo"], s2["vs_nifty500"]["hi"]]},
+                  "text": (f"{res.get('window', ['2011', ''])[0][:4]}–today, failed stocks included, 15 bps a side: {f['cagr']:+.1%}/yr, Sharpe {f['sharpe']:.2f}, "
+                           f"worst drawdown {f['maxdd']:.0%}. Chosen on 2011–2018 only; since 2019 (out of sample for the choice) "
+                           f"{s2['cagr']:+.1%}/yr vs the Nifty 500's {s2['nifty500']:+.1%}, excess {s2['vs_nifty500']['excess']:+.1%} "
+                           f"(90% interval {s2['vs_nifty500']['lo']:+.1%} to {s2['vs_nifty500']['hi']:+.1%}"
+                           + (": not distinguishable from zero)." if s2["vs_nifty500"]["lo"] < 0 < s2["vs_nifty500"]["hi"] else ")."))}
+        out[tr] = {"code": code, "strategy": I.CANDIDATES[code][1] if code else "cash — no candidate passed the gate",
+                   "rule": I.TRACK_RULE.get(code, "holds cash"), "holding_period": I.track_hold(code),
+                   "chosen_by": "pre-registered rule (RESEARCH_INDIA §7)" if rule_pick.get(tr) == code else "Arka's override",
+                   "why": res.get("why", {}).get(tr), "evidence": ev,
+                   "weights": dict(b.select("ticker", "target_weight").iter_rows()) if b.height else {}}
+    if "combined" in res:
+        cb = res["combined"]
+        out_c = {"sleeves": cb["sleeves"], "cagr": cb["full"]["cagr"], "sharpe": cb["full"]["sharpe"], "maxdd": cb["full"]["maxdd"],
+                 "2019_on_cagr": cb["second_half"]["cagr"], "correlation": cb["correlation"]}
+        for d in out.values():
+            d["combined"] = out_c
+    return out
 
 
 def _us_extras(cfg) -> dict:

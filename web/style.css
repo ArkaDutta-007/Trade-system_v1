@@ -54,3 +54,7 @@ th { color: var(--muted); font-weight: 500; } td.n, th.n { text-align: right; fo
 svg text { fill: var(--muted); font-size: 11px; }
 footer { text-align: center; color: var(--muted); font-size: .78rem; padding: 2rem 1rem; }
 .spin { color: var(--muted); padding: 1rem 0; }
+.tracks { display: flex; gap: .4rem; flex-wrap: wrap; margin: 0 0 .7rem; }
+.trk { background: var(--chip); color: inherit; border: 1px solid transparent; border-radius: 99px; padding: .3rem .8rem; cursor: pointer; }
+.trk.on { border-color: var(--accent); font-weight: 600; }
+.trackcard { margin-bottom: .8rem; } .trackcard p { margin: .4rem 0 0; }

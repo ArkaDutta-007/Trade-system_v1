@@ -13,7 +13,10 @@ LOG="$OPS/logs/india-$TODAY.log"
 OUT="$OPS/briefs/india-$TODAY.md"
 echo "=== india_daily start $(date -Is) ===" >> "$LOG"
 if timeout 3600 ts india daily > "$OUT.tmp" 2>> "$LOG"; then
-  mv "$OUT.tmp" "$OUT"; cp -f "$OUT" "$OPS/briefs/india-latest.md"; RC=0
+  mv "$OUT.tmp" "$OUT"; RC=0
+  # the three parallel tracks (RESEARCH_INDIA §7): long-term, short-term, mixed — top 10 each with reasons
+  timeout 900 ts india picks --track all --top 10 --k 2 >> "$OUT" 2>> "$LOG" || echo "track picks FAILED" >> "$LOG"
+  cp -f "$OUT" "$OPS/briefs/india-latest.md"
 else
   RC=$?; echo "india daily FAILED rc=$RC" >> "$LOG"; cat "$OUT.tmp" >> "$LOG" 2>/dev/null; rm -f "$OUT.tmp"
 fi

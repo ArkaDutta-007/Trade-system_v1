@@ -75,6 +75,9 @@ def snapshot(reg: Registry) -> dict:
                 continue
         out["markets"][m] = {"name": name, "as_of": str(v.as_of), "model": v.model_name, "regime": v.meta,
                              "weights": v.weights, "evidence": v.evidence, "picks": picks, "universe": names}
+        trs = v.tracks()
+        if trs:
+            out["markets"][m]["tracks"] = {tr: {"track": {k: d[k] for k in d if k != "holdings"}, "picks": v.picks(30, 6, tr)} for tr, d in trs.items()}
     return out
 
 
