@@ -35,6 +35,7 @@ class SimConfig:
     cost_bps: float = 10.0
     trade_rate: float = 0.35
     regime_overlay: bool = True
+    cash_interest: bool = False      # credit uninvested cash with the market's short rate (Market.set_cash)
     book: BookConfig = field(default_factory=lambda: BookConfig(min_price=0.0, min_dollar_volume=0.0, max_per_sector=1000))
 
 
@@ -103,9 +104,22 @@ class Market:
         s2 = csq - np.vstack([np.zeros((n, N)), csq[:-n]]) if T > n else csq
         k = np.minimum(np.arange(1, T + 1), n)[:, None]
         self.dvol = np.sqrt(np.maximum(s2 / k - (s1 / k) ** 2, 1e-10))
+        self.rf = np.zeros(T)                                     # daily short rate for cash (0 unless set_cash)
         self.regime = np.ones(T, dtype=bool)
         if regime:
             self.regime = np.array([bool(regime.get(d, True)) for d in self.dates])
+
+    def set_cash(self, annual: pl.DataFrame) -> None:
+        """``date, rate`` (annual, decimal) → a daily rate on every session (forward-filled; earlier sessions take
+        the first value)."""
+        a = annual.sort("date")
+        ds, rs = a["date"].to_list(), a["rate"].to_list()
+        j, out = 0, []
+        for d in self.dates:
+            while j + 1 < len(ds) and ds[j + 1] <= d:
+                j += 1
+            out.append(rs[j] if ds and (ds[j] <= d or j == 0) else 0.0)
+        self.rf = (1 + np.asarray(out, dtype=float)) ** (1 / 252) - 1
 
     def matrix(self, df: pl.DataFrame, col: str, fill: float = np.nan) -> np.ndarray:
         M = np.full((len(self.dates), len(self.tickers)), fill)
@@ -123,8 +137,9 @@ def _one(mk: Market, S: np.ndarray, E: np.ndarray, cfg: SimConfig, offset: int, 
     log, turn = [], 0.0
     reb = set(range(first + offset, T, cfg.rebalance))
     for t in range(first, T):
-        if t > first:                                     # weights are fractions of equity; cash earns 0
-            pr = float(w @ mk.R[t])
+        if t > first:                                     # weights are fractions of equity; cash earns the short rate if set
+            cash = max(0.0, 1.0 - float(w.sum())) * (mk.rf[t] if cfg.cash_interest else 0.0)
+            pr = float(w @ mk.R[t]) + cash
             rets[t - first] = pr
             w = w * (1 + mk.R[t]) / max(1 + pr, 1e-9)
         if t in reb:

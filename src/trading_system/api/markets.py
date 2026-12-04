@@ -273,14 +273,19 @@ class Registry:
         idx = [order[t] for t in xs["ticker"].to_list()]
         book = I.targets(xs, meta).select("ticker", "target_weight")
         other = "fn" if lm == "base" else "base"
+        mo = I.mom30(sl).sort("score", descending=True).with_columns(mrank=pl.int_range(1, pl.len() + 1))
+        mrank = dict(mo.select("ticker", "mrank").iter_rows())
 
         def opinions(t):
+            o = {}
             r = xs.filter(pl.col("ticker") == t)
-            if r.height == 0 or f"comp_{other}" not in xs.columns:
-                return {}
-            v = r[f"comp_{other}"][0]
-            pct = float((xs[f"comp_{other}"] < v).mean() * 100) if v is not None else None
-            return {f"{'factor-neutral' if other == 'fn' else 'base'} model percentile": pct}
+            if r.height and f"comp_{other}" in xs.columns and r[f"comp_{other}"][0] is not None:
+                v = r[f"comp_{other}"][0]
+                o[f"{'factor-neutral' if other == 'fn' else 'base'} model percentile"] = float((xs[f"comp_{other}"] < v).mean() * 100)
+            k = mrank.get(t)
+            o["momentum-30 rule (the best-tested India strategy)"] = (f"rank {k} of {len(mrank)} among the 200 most traded — "
+                                                                       + ("IN its 30-name list" if k <= 30 else "not in its 30-name list")) if k else "outside the 200 most traded: not eligible"
+            return o
 
         def context(t):
             r = xs.filter(pl.col("ticker") == t)

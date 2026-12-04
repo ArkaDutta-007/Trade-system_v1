@@ -119,6 +119,11 @@ def india_picks(config: str = CONFIG_OPT, top: int = typer.Option(20), universe:
         rprint(f"{i:>2}. *{r['ticker'].removesuffix('.NS')}* ₹{r['price']:,.0f} · {r['book']['weight']:.1%} · {r.get('segment') or ''}{er} — {up}")
     if v.evidence.get("text"):
         rprint(f"_{v.evidence['text']}_")
+    from .alpha import india as I
+    pw = I.load_panel(_cfg(config))
+    mo = I.mom30(pw.filter(pl.col("date") == pw["date"].max())).sort("score", descending=True).head(30)
+    rprint("📈 Momentum-30 list (the best-tested India strategy: 30 names, equal weight, refreshed every 126 sessions; "
+           "next trade per the in_mom30 paper book): " + ", ".join(t.removesuffix(".NS") for t in mo["ticker"].to_list()))
 
 
 @india_app.command("status")

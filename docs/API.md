@@ -43,7 +43,8 @@ python3 tsclient.py backtest us --model challenger --universe top300 --top-k 30
 | `GET /v1/forecast/{market}/{ticker}` | the forecast record for any name in the model's universe. Add `?narrative=true` for a written explanation and `?live=true` for a delayed quote |
 | `GET /v1/search/{market}?q=` | tickers and company names matching `q` |
 | `POST /v1/simulate/portfolio` | Monte Carlo: `{"market", "holdings": {ticker: weight} or "picks", "horizon_days", "paths", "drift": "model"\|"historical"\|"zero"}` |
-| `POST /v1/simulate/backtest` | book replay: `{"market", "model", "universe", "top_k", "rebalance_days", "cost_bps", "start", "end", "tranches"}` |
+| `GET /v1/strategies/{market}` | strategies the backtest can replay, each with its honest results, sub-periods, forward Monte Carlo, survivorship bias, capacity and overfitting checks |
+| `POST /v1/simulate/backtest` | book replay: `{"market", "model", "universe", "top_k", "rebalance_days", "cost_bps", "start", "end", "tranches", "regime_overlay", "cash_interest"}`. Fields you leave out take the strategy's own defaults |
 
 Indian tickers can be given with or without `.NS`.
 
@@ -74,5 +75,6 @@ Indian tickers can be given with or without `.NS`.
   - It returns the mean, quantiles, probability of loss, 95% VaR and CVaR, and the drawdown distribution.
 - **Backtest.** Replays the production book rules on scores where each date was scored by a model trained only on earlier data. Universes are point in time, failed stocks included.
   - US models: `production`, `challenger`, `factor_neutral`. Universes `top300` or `all`. Scores from Nov 2024 on.
-  - India models: `base`, `fn`. Universes `large`, `large+mid` or `all`. Scores from 2011 on.
+  - India strategies: `momentum30`, `model`, `blend`, `momentum12_1`, `model_fn`, `low_volatility`, `equal_weight`. Universes `large`, `large+mid`, `top200` or `all`. Scores from 2011 on.
+  - `cash_interest: true` (India) credits idle cash with the 3-month rate.
   - Reported: tranches averaged over several start days, the spread across start days, calendar years, and the excess over SPY or the Nifty 500 with a bootstrap interval.

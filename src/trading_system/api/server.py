@@ -237,15 +237,18 @@ class PortfolioSim(BaseModel):
 
 class BacktestSim(BaseModel):
     market: Literal["us", "in"]
-    model: Literal["production", "challenger", "factor_neutral", "base", "fn"] = Field("challenger", description="us: production|challenger|factor_neutral; in: base|fn")
-    universe: Literal["top300", "all", "large", "large+mid"] = Field("large+mid", description="us: top300|all; in: large|large+mid|all")
-    top_k: int = Field(20, ge=5, le=100)
-    rebalance_days: int = Field(21, ge=5, le=126)
-    cost_bps: float = Field(10.0, ge=0, le=200, description="per side, all-in")
+    model: str = Field("challenger", description="us: production | challenger | factor_neutral. in: model | model_fn | momentum30 | "
+                                                 "momentum12_1 | low_volatility | blend | equal_weight (base/fn = model/model_fn). "
+                                                 "GET /v1/strategies/{market} lists them with their honest results")
+    universe: str | None = Field(None, description="us: top300 | all. in: large | large+mid | top200 | all. Default: the strategy's own")
+    top_k: int | None = Field(None, ge=5, le=250, description="default: the strategy's own (20; momentum30 30)")
+    rebalance_days: int | None = Field(None, ge=5, le=252, description="default: the strategy's own (21; momentum30 126)")
+    cost_bps: float | None = Field(None, ge=0, le=200, description="per side, all-in. Default: US 10, India 15")
     start: date | None = None
     end: date | None = None
-    tranches: int = Field(4, ge=1, le=8)
-    regime_overlay: bool = True
+    tranches: int | None = Field(None, ge=1, le=8, description="start days spread over one rebalance cycle; default: the strategy's own (4; momentum30 6)")
+    regime_overlay: bool | None = Field(None, description="half gross below the market's 200-day trend. Default: the strategy's own")
+    cash_interest: bool = Field(False, description="India: credit uninvested cash with the 3-month rate")
 
 
 def _prices(market: str, tickers: list[str] | None, days: int | None = None) -> pl.DataFrame:
@@ -318,53 +321,102 @@ def simulate_portfolio(req: PortfolioSim):
 _markets_cache: dict[str, tuple[float, sim.Market, pl.DataFrame]] = {}
 
 
-def _backtest_inputs(market: str, model: str, universe: str):
+def _market(market: str, tickers: list[str], start, regime: dict) -> sim.Market:
+    hit = _markets_cache.get(market)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    if market == "in":
+        from ..alpha import india as I
+        mk = I.market(reg().cfg)
+    else:
+        mk = sim.Market(_prices(market, tickers), start=start, regime=regime)
+    _markets_cache[market] = (time.time(), mk, None)
+    return mk
+
+
+def _backtest_inputs(req: "BacktestSim"):
+    """(market, scores, eligible rows or None, the strategy's SimConfig)."""
     cfg = reg().cfg
-    if market == "us":
-        names = {"production": "production", "challenger": "challenger", "factor_neutral": "factor_neutral"}
-        if model not in names:
+    if req.market == "us":
+        if req.model not in ("production", "challenger", "factor_neutral"):
             raise HTTPException(422, "us models: production | challenger | factor_neutral")
-        sp = cfg.path("data_gold") / "honest" / f"{names[model]}.parquet"
+        sp = cfg.path("data_gold") / "honest" / f"{req.model}.parquet"
+        if not sp.exists():
+            raise HTTPException(503, f"walk-forward scores for us/{req.model} not built yet (weekly honest test)")
         from ..alpha import challenger as C
         panel = C.load_panel(cfg).select("date", "ticker", "log_dv_21", "close", "mkt_trend_200")
         panel = panel.with_columns(liq_rank=pl.col("log_dv_21").rank(descending=True, method="ordinal").over("date"))
-        cut = {"top300": 300, "all": 10 ** 6}.get(universe)
+        cut = {"top300": 300, "all": 10 ** 6}.get(req.universe or "top300")
         if cut is None:
             raise HTTPException(422, "us universes: top300 | all")
-    else:
-        from ..alpha import india as I
-        if model not in ("base", "fn"):
-            raise HTTPException(422, "in models: base | fn")
-        sp = I.root(cfg) / f"composite_{model}.parquet"
-        panel = I.load_panel(cfg).select("date", "ticker", "liq_rank", "close", "mkt_trend_200")
-        cut = {"large": I.LARGE_CUT, "large+mid": I.MID_CUT, "all": I.TOP}.get(universe)
-        if cut is None:
-            raise HTTPException(422, "in universes: large | large+mid | all")
-    if not sp.exists():
-        raise HTTPException(503, f"walk-forward scores for {market}/{model} not built yet")
-    scores = pl.read_parquet(sp)
-    scores = scores.rename({"composite": "score"}) if "composite" in scores.columns else scores
-    elig = panel.filter(pl.col("liq_rank") <= cut, pl.col("close") >= 5).select("date", "ticker")
-    from ..alpha.portfolio import market_regime_on
-    regime = {d: market_regime_on(x) for d, x in panel.group_by("date").agg(pl.col("mkt_trend_200").first()).iter_rows()}
-    key = f"{market}"
-    hit = _markets_cache.get(key)
-    if hit and time.time() - hit[0] < 3600:
-        mk = hit[1]
-    else:
-        mk = sim.Market(_prices(market, panel["ticker"].unique().to_list()), start=scores["date"].min(), regime=regime)
-        _markets_cache[key] = (time.time(), mk, panel)
-    return mk, scores.select("date", "ticker", "score"), elig
+        scores = pl.read_parquet(sp).select("date", "ticker", "score")
+        from ..alpha.portfolio import market_regime_on
+        regime = {d: market_regime_on(x) for d, x in panel.group_by("date").agg(pl.col("mkt_trend_200").first()).iter_rows()}
+        mk = _market("us", panel["ticker"].unique().to_list(), scores["date"].min(), regime)
+        elig = panel.filter(pl.col("liq_rank") <= cut, pl.col("close") >= 5).select("date", "ticker")
+        return mk, scores, elig, sim.SimConfig(cost_bps=10.0)
+    from ..alpha import india as I
+    name = {"base": "model", "fn": "model_fn"}.get(req.model, req.model)
+    if name not in I.STRATEGIES:
+        raise HTTPException(422, f"in strategies: {', '.join(I.STRATEGIES)}")
+    pw = I.load_panel(cfg)
+    sp = I.root(cfg) / "strategies" / f"{name}.parquet"
+    scores, scfg, uni = I.strategy(cfg, name, pw)
+    if sp.exists() and name not in ("model", "model_fn"):
+        scores = pl.read_parquet(sp)
+    uni = req.universe or uni
+    if uni not in ("large", "large+mid", "top200", "all"):
+        raise HTTPException(422, "in universes: large | large+mid | top200 | all")
+    elig = None if uni == "top200" and name == "momentum30" else I.universe_rows(pw, uni)
+    mk = _market("in", [], None, {})
+    return mk, scores.select("date", "ticker", "score"), elig, scfg
+
+
+@app.get("/v1/strategies/{market}", dependencies=[Depends(auth)])
+def strategies(market: str):
+    """Strategies that /v1/simulate/backtest can replay, with their honest-test results."""
+    cfg = reg().cfg
+    if market == "us":
+        p = cfg.path("reports") / "alpha" / "honest_latest.json"
+        h = json.loads(p.read_text()) if p.exists() else {}
+        return {"market": "us", "window": h.get("window"), "strategies": {
+            "production": {"description": "production model (survivor-trained), production book", "honest": h.get("production_top20")},
+            "challenger": {"description": "point-in-time model + top-500 training", "honest": h.get("challenger_top20")},
+            "factor_neutral": {"description": "factor-neutral point-in-time model", "honest": h.get("challenger_top20_fn")}},
+            "benchmark": h.get("spy")}
+    if market != "in":
+        raise HTTPException(404, "markets: us | in")
+    from ..alpha import india as I
+    p = cfg.path("reports") / "alpha" / "india_backtests.json"
+    b = json.loads(p.read_text()) if p.exists() else {}
+    keep = ("cagr", "sharpe", "sharpe_ci", "maxdd", "vol", "beta", "vs_nifty500", "turnover_per_year", "periods", "rolling_3y_excess", "worst_drawdown")
+    out = {}
+    for name, (desc, uni) in I.STRATEGIES.items():
+        a = b.get("A", {})
+        out[name] = {"description": desc, "default_universe": uni,
+                     "honest": {k: a.get(f"{name} · cash 0", {}).get(k) for k in keep},
+                     "honest_with_cash_interest": {k: a.get(f"{name} · cash T-bill", {}).get(k) for k in ("cagr", "sharpe", "vs_nifty500")},
+                     "forward_monte_carlo": b.get("F", {}).get(f"{name} · cash 0")}
+    return {"market": "in", "window": b.get("window"), "strategies": out, "benchmarks": {k: {kk: v.get(kk) for kk in ("cagr", "sharpe", "maxdd")}
+                                                                                          for k, v in b.get("benchmarks", {}).items()},
+            "survivorship_bias": b.get("C"), "capacity": b.get("D"), "overfitting": b.get("E")}
 
 
 @app.post("/v1/simulate/backtest", dependencies=[Depends(auth)])
 def simulate_backtest(req: BacktestSim):
     with _heavy:
-        mk, scores, elig = _backtest_inputs(req.market, req.model, req.universe)
+        mk, scores, elig, base = _backtest_inputs(req)
         if req.end:
             scores = scores.filter(pl.col("date") <= req.end)
-        offs = tuple(int(i * req.rebalance_days / req.tranches) for i in range(req.tranches))
-        cfg = sim.SimConfig(top_k=req.top_k, rebalance=req.rebalance_days, offsets=offs, cost_bps=req.cost_bps, regime_overlay=req.regime_overlay)
+        from dataclasses import replace as _rp
+        k = req.top_k or base.top_k
+        reb = req.rebalance_days or base.rebalance
+        offs = base.offsets if (req.tranches is None and reb == base.rebalance) else \
+            tuple(int(i * reb / (req.tranches or 4)) for i in range(req.tranches or 4))
+        cfg = _rp(base, top_k=k, book=_rp(base.book, top_k=k), rebalance=reb, offsets=offs,
+                  cost_bps=base.cost_bps if req.cost_bps is None else req.cost_bps,
+                  regime_overlay=base.regime_overlay if req.regime_overlay is None else req.regime_overlay,
+                  cash_interest=req.cash_interest)
         r = sim.backtest(mk, scores, elig, cfg, start=req.start)
         if "error" in r:
             raise HTTPException(422, r["error"])

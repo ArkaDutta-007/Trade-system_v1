@@ -185,19 +185,24 @@ async function runSim(ev) {
 }
 
 function btOptions() {
-  const m = S.market === "us" ? [["challenger", "challenger (point-in-time)"], ["factor_neutral", "factor-neutral"], ["production", "production"]] : [["base", "base"], ["fn", "factor-neutral"]];
-  const u = S.market === "us" ? [["top300", "300 most liquid"], ["all", "all 1000"]] : [["large+mid", "large + mid (250)"], ["large", "large (100)"], ["all", "all 500"]];
+  const m = S.market === "us" ? [["challenger", "challenger (point-in-time)"], ["factor_neutral", "factor-neutral"], ["production", "production"]]
+    : [["momentum30", "momentum-30 (best tested)"], ["model", "India model"], ["blend", "model + momentum blend"], ["momentum12_1", "12-1 momentum"],
+       ["model_fn", "factor-neutral model"], ["low_volatility", "low volatility"], ["equal_weight", "equal weight (control)"]];
+  const u = S.market === "us" ? [["", "strategy default"], ["top300", "300 most liquid"], ["all", "all 1000"]]
+    : [["", "strategy default"], ["large+mid", "large + mid (250)"], ["large", "large (100)"], ["top200", "200 most traded"], ["all", "all 500"]];
   $("#btModel").innerHTML = m.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
   $("#btUni").innerHTML = u.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
-  $("#btCost").value = S.market === "in" ? 15 : 10;
+  $("#btCost").value = ""; $("#btK").value = ""; $("#btReb").value = "";
+  $("#btCash").closest("label").hidden = S.market !== "in";
 }
 
 async function runBt(ev) {
   ev.preventDefault();
   const el = $("#btOut"); el.innerHTML = `<div class="spin">Replaying… (the first run per market loads a few years of prices)</div>`;
   try {
-    const body = { market: S.market, model: $("#btModel").value, universe: $("#btUni").value, top_k: +$("#btK").value, rebalance_days: +$("#btReb").value, cost_bps: +$("#btCost").value };
-    if ($("#btStart").value) body.start = $("#btStart").value;
+    const body = { market: S.market, model: $("#btModel").value, cash_interest: S.market === "in" && $("#btCash").checked };
+    for (const [k, id] of [["universe", "#btUni"], ["top_k", "#btK"], ["rebalance_days", "#btReb"], ["cost_bps", "#btCost"], ["start", "#btStart"]]) {
+      const v = $(id).value; if (v !== "") body[k] = ["top_k", "rebalance_days", "cost_bps"].includes(k) ? +v : v; }
     const r = await api("/v1/simulate/backtest", body);
     const s = r.stats, b = r.benchmark, e = r.excess_vs_benchmark;
     const series = [{ name: "book", color: "var(--accent)", pts: r.equity_curve }]; if (r.benchmark_curve) series.push({ name: b.name, color: "var(--muted)", pts: r.benchmark_curve });

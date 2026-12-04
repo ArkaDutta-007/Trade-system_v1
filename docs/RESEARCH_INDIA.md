@@ -104,6 +104,10 @@ protection.
 
 ## 4. Results (run 2026-12-04, test window 2011-01-03 → 2026-12-03)
 
+> **Correction (2026-12-04, later).** The momentum-30 book first read +20.3%/yr. Its tranches started only within the
+> first half of its 126-session cycle (days 0–63). Spread over the whole cycle (0–105), it makes +19.3%/yr (single start
+> days range from 16.5% to 21.0%), +8.1%/yr over the Nifty 500 (95% CI +3.0 to +14.0). The table now shows that figure.
+
 The design above, run once. 63 walk-forward folds per model, about 21 minutes on the RTX 2070. Code: `ts india honest`.
 Result file: `reports/alpha/india_honest.json`.
 
@@ -126,7 +130,7 @@ For comparison, the US production model's honest IC is about +0.03 and was near 
 
 | book | CAGR | Sharpe | max drawdown | volatility | vs Nifty 500 per year (95% CI) |
 |---|---|---|---|---|---|
-| **momentum-30 style** (30 names, 6-monthly) | **+20.3%** | 1.04 | −36.0% | 20% | **+9.0% (+3.5, +14.4)** |
+| **momentum-30 style** (30 names, 6-monthly) | **+19.3%** | 1.00 | −36.6% | 20% | **+8.1% (+3.0, +14.0)** |
 | 12-1 momentum, top-20, all 500 | +15.9% | 1.07 | −31.6% | 15% | +4.4% (−2.6, +10.5) |
 | **base model, top-20, all 500** | **+15.5%** | **1.71** | **−16.9%** | 9% | +3.4% (−1.5, +8.8) |
 | **base model, top-20, large+mid** (pre-registered main book) | **+13.4%** | **1.41** | **−17.4%** | 9% | +1.6% (−3.5, +6.9) |
@@ -167,4 +171,93 @@ Reading this:
 - **Daily job:** `ts india daily` runs at 10:00 ET, after NSE publishes the day's files. It writes `~/trade-ops/briefs/india-latest.md`, which the 05:15 digest quotes.
 - **Paper books** (₹10 lakh each, in `~/trade-ops/portfolio/india/`): `in_top20`, its equal-weight control `in_ew250`, and `in_nifty50`.
 - **API and website:** `docs/API.md`, live at `trade.duttaarka.com` once DNS is in place.
+
+## 6. The full backtest suite (2026-12-04)
+
+`ops/research/india_backtests_2026_12.py` runs on the same simulator as the API and the website (`alpha/sim.py`):
+52 strategy variants plus robustness checks, in about 2 minutes. It runs weekly. Results are in
+`reports/alpha/india_backtests.json` and through the API at `GET /v1/strategies/in`.
+
+**Strategies at their default settings, 2011-01-03 → 2026-12-04, failed companies included, 15 bps per side:**
+
+| strategy | CAGR | Sharpe (95% CI) | max drawdown | beta | vs Nifty 500 (95% CI) | with cash at India's 3-month rate |
+|---|---|---|---|---|---|---|
+| **momentum-30** | **+19.3%** | 1.00 (0.49–1.51) | −36.6% | 1.02 | **+8.1% (+3.0, +14.0)** | +19.4%; vs index +8.2% (+3.1, +14.2) |
+| blend: model + momentum (post hoc) | +16.5% | 1.32 (0.77–1.86) | −21.6% | 0.58 | +4.5% (−1.1, +10.1) | +18.8%; vs index +6.5% (+0.9, +12.0) |
+| 12-1 momentum, top-20 | +15.9% | 1.07 | −31.6% | 0.62 | +4.4% (−3.3, +10.8) | +18.7% |
+| **India model, top-20 large+mid** | **+13.4%** | **1.41 (0.82–2.01)** | **−17.4%** | **0.48** | +1.5% (−3.7, +6.7) | **+15.8%; Sharpe 1.64; vs index +3.7% (−1.7, +8.8)** |
+| factor-neutral model | +10.4% | 1.17 | −18.9% | 0.47 | −1.2% | +13.0% |
+| low volatility | +8.6% | 0.99 | −16.6% | 0.44 | −2.8% | +10.6% |
+| equal-weight large+mid (control) | +8.8% | 0.53 | −54.7% | 1.12 | −1.1% | +8.9% |
+| Nifty 500 / Nifty 50 (price indices) | +10.6% / +9.6% | 0.71 / 0.64 | −38.3% / −38.4% | | | |
+
+How to read the two leaders:
+
+- **Momentum-30 maximises return.** It beat the index in every sub-period:
+
+  | period | momentum-30 | Nifty 500 |
+  |---|---|---|
+  | 2011–2015 | +17.7% | +6.5% |
+  | 2016–2020 | +14.4% | +11.6% |
+  | 2021–2026 | +24.9% | +13.4% |
+
+  - Over rolling 3-year windows it beat the index 95% of the time (worst −2.0%/yr, median +8.0%/yr).
+  - It takes full market risk (beta 1.0). Its worst fall was −36.6%, from 2018-01 to 2020-03.
+  - Bad years: −16% in 2011, −11% in 2018, −8% in 2022, 0% in 2025.
+- **The model minimises risk.** Its beta is 0.48, capturing 54% of the index's up days and 47% of its down days. Its worst fall was 2020-02 to 2020-03, recovered by 2020-09.
+  - With idle cash earning the 3-month rate (as it would in a real account), it makes +15.8%/yr at a Sharpe of 1.64.
+  - Its excess over the index is still not statistically proven.
+
+**Sensitivity** (one change at a time from the default; full grid in the JSON):
+
+- **Costs:** at 50 bps per side the model makes +11.7%/yr and momentum-30 +19.0%. Neither depends on cheap trading.
+- **Model book size:** 10 names give +15.2%/yr, 20 give +13.4%, 50 give +10.7%. The signal is strongest at the top.
+- **Rebalance frequency:**
+  - Model weekly: +14.9%/yr, but turnover rises to 14× a year.
+  - Model quarterly: +11.3%/yr.
+  - Momentum-30 monthly: +18.2%/yr; yearly: +17.4%.
+- **Universe:** the model makes +9.4%/yr in large caps only and +15.5% across all 500. Like momentum, its edge is larger outside the top 100.
+- **Without the trend overlay:** the model makes +16.7%/yr, but its drawdown nearly doubles (−29.3% against −17.4%).
+
+These are one-at-a-time looks, so the best cell of each row is flattered: don't pick settings from them.
+
+**Survivorship bias** (the same rules run on today's survivors only, which is what a survivor-only test shows):
+
+| strategy | inflation from survivors only |
+|---|---|
+| equal weight | +4.5%/yr |
+| momentum-30 | +3.1%/yr |
+| model | +0.6%/yr |
+
+This is why the point-in-time archive matters.
+
+**Capacity** (each rebalance's trades as a share of the stock's 21-day median traded value):
+
+- **₹1 crore and ₹10 crore:** trades are well under 1% of daily volume (p95 below 5%). No practical limit.
+- **₹100 crore:** momentum-30's p95 trade is 49% of a day's volume, and 29% of its trades exceed 10%. It would need to trade over several days. The model book's p95 is 26%.
+
+**Overfitting:**
+
+- The probability of backtest overfitting across all 52 variants is 0.01: the variants that ranked well in one half of the history kept ranking well in the other.
+- The best variant's deflated Sharpe probability is about 1.0 after allowing for 52 trials.
+- This argues against luck in the ranking. It does not remove the limits in §4.
+
+**Forward Monte Carlo** (block bootstrap of each book's own daily history):
+
+| book | 1-year median (5–95%) | P(loss), 1 year | P(beat Nifty 500), 1 year / 3 years |
+|---|---|---|---|
+| momentum-30 | +20% (−16% to +64%) | 18% | 77% / 89% |
+| model | +14% (−5% to +36%) | 13% | 58% / 66% |
+
+These assume the future resembles 2011–2026.
+
+**Being tested live** (paper books in ₹, from 2026-12-04):
+
+- `in_top20`: the model.
+- `in_mom30`: momentum-30.
+- `in_blend`: the blend. It was found after looking at the results, so only its live record counts.
+- `in_ew250`: the equal-weight control.
+- `in_nifty50`: Nifty 50 ETF.
+
+Every strategy can be replayed with any settings through `POST /v1/simulate/backtest`, or the Backtest tab on the website.
 

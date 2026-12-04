@@ -275,6 +275,87 @@ def mom30(pw: pl.DataFrame) -> pl.DataFrame:
     return u.select("date", "ticker", score=(z("a") + z("b")) / 2).drop_nulls("score")
 
 
+# ── strategy library (backtests, API replays, paper books) ────────────────────
+
+def cash_rates(cfg, refresh: bool = False) -> pl.DataFrame:
+    """India's 3-month interbank rate (FRED INDIR3TIB01STM, monthly, 2011-11 →) as ``date, rate`` (decimal).
+    Cached in data/bronze/nse/rf.parquet; the FRED key comes from the environment and is never logged."""
+    p = store(cfg).bronze / "rf.parquet"
+    if p.exists() and not refresh and time.time() - p.stat().st_mtime < 7 * 86400:
+        return pl.read_parquet(p)
+    import requests
+    key = os.environ.get("FRED_API_KEY", "")
+    try:
+        r = requests.get("https://api.stlouisfed.org/fred/series/observations",
+                         params={"series_id": "INDIR3TIB01STM", "api_key": key, "file_type": "json"}, timeout=30)
+        obs = [o for o in r.json().get("observations", []) if o["value"] not in (".", "")]
+        out = pl.DataFrame({"date": [date.fromisoformat(o["date"]) for o in obs], "rate": [float(o["value"]) / 100 for o in obs]})
+        if out.height:
+            out.write_parquet(p)
+            return out
+    except Exception as e:  # noqa: BLE001 — cash credit is an enrichment
+        logger.warning(f"india cash rate unavailable: {str(e)[:100]}")
+    return pl.read_parquet(p) if p.exists() else pl.DataFrame({"date": [date(2008, 1, 1)], "rate": [0.065]})
+
+
+# momentum-30 trades every 126 sessions: its tranches start across the whole cycle (until 2026-12-04 they covered only
+# the first half, 0-63, which read +20.3%/yr against +19.3% over the full cycle)
+MOM30_OFFSETS = (0, 21, 42, 63, 84, 105)
+EW_BOOK = BookConfig(min_price=0.0, min_dollar_volume=0.0, max_per_sector=1000, inv_vol_blend=0.0, max_weight=1.0, vol_target=None)
+STRATEGIES = {
+    "model": ("India model (live model, production book rules)", "large+mid"),
+    "model_fn": ("Factor-neutral India model (production book rules)", "large+mid"),
+    "momentum30": ("Nifty200 Momentum 30 style: 30 names, equal weight, every 126 sessions", "top200"),
+    "momentum12_1": ("12-1 momentum, top-20, production book rules", "all"),
+    "low_volatility": ("Lowest 1-year volatility, top-20, production book rules", "large+mid"),
+    "blend": ("50/50 blend of the model and the momentum-30 score (post hoc, see RESEARCH_INDIA §6)", "large+mid"),
+    "equal_weight": ("Equal weight of the whole large+mid universe, monthly (control)", "large+mid"),
+}
+
+
+def strategy(cfg, name: str, pw: pl.DataFrame | None = None) -> tuple[pl.DataFrame, sim.SimConfig, str]:
+    """``(scores: date, ticker, score; SimConfig; default universe)`` for a named strategy (see STRATEGIES)."""
+    pw = pw if pw is not None else load_panel(cfg)
+    z = lambda c: (pl.col(c) - pl.col(c).mean().over("date")) / (pl.col(c).std().over("date") + 1e-9)
+    prod = sim.SimConfig(cost_bps=COST_BPS)
+    if name in ("model", "model_fn"):
+        m = live_model(cfg) if name == "model" else "fn"
+        sc = pl.read_parquet(root(cfg) / f"composite_{m}.parquet").select("date", "ticker", "score")
+        return sc, prod, STRATEGIES[name][1]
+    if name == "momentum30":
+        return mom30(pw), sim.SimConfig(top_k=30, rebalance=126, offsets=MOM30_OFFSETS, cost_bps=COST_BPS, trade_rate=1.0,
+                                        regime_overlay=False, book=replace(EW_BOOK, top_k=30)), "top200"
+    if name == "momentum12_1":
+        return pw.select("date", "ticker", score=pl.col("mom_12_1").cast(pl.Float64)).drop_nulls("score"), prod, "all"
+    if name == "low_volatility":
+        return pw.select("date", "ticker", score=-pl.col("vol_252").cast(pl.Float64)).drop_nulls("score"), prod, "large+mid"
+    if name == "blend":
+        mdl = pl.read_parquet(root(cfg) / f"composite_{live_model(cfg)}.parquet").select("date", "ticker", m="score")
+        mo = mom30(pw).rename({"score": "mo"})
+        j = mdl.join(mo, on=["date", "ticker"], how="left").with_columns(pl.col("mo").fill_null(pl.col("mo").min().over("date")))
+        return j.select("date", "ticker", score=0.5 * z("m") + 0.5 * z("mo")).drop_nulls("score"), prod, "large+mid"
+    if name == "equal_weight":
+        e = pw.filter(pl.col("liq_rank") <= MID_CUT).select("date", "ticker", score=pl.lit(1.0))
+        return e, sim.SimConfig(top_k=MID_CUT, cost_bps=COST_BPS, trade_rate=1.0, regime_overlay=False, offsets=(0,),
+                                book=replace(EW_BOOK, top_k=MID_CUT)), "large+mid"
+    raise KeyError(name)
+
+
+def universe_rows(pw: pl.DataFrame, universe: str) -> pl.DataFrame:
+    cut = {"large": LARGE_CUT, "top200": 200, "large+mid": MID_CUT, "all": TOP}[universe]
+    return pw.filter(pl.col("liq_rank") <= cut, pl.col("close") >= MIN_PRICE_INR).select("date", "ticker")
+
+
+def market(cfg, pw: pl.DataFrame | None = None, px: pl.DataFrame | None = None) -> sim.Market:
+    """The simulation market for India: prices of every name ever in the universe, the regime and the cash rate."""
+    pw = pw if pw is not None else load_panel(cfg)
+    px = px if px is not None else load_prices(cfg)
+    regime = {d: market_regime_on(v) for d, v in pw.group_by("date").agg(pl.col("mkt_trend_200").first()).iter_rows()}
+    mk = sim.Market(px.filter(pl.col("ticker").is_in(pw["ticker"].unique().to_list())), start=TRAIN_START_CUT, regime=regime)
+    mk.set_cash(cash_rates(cfg))
+    return mk
+
+
 def honest(cfg, progress=print) -> dict:
     """The pre-registered honest test (docs/RESEARCH_INDIA.md §3). Writes reports/alpha/india_honest.json."""
     t0 = time.time()
@@ -332,7 +413,7 @@ def honest(cfg, progress=print) -> dict:
             if k == "momentum-30 style":
                 if u != "large+mid":
                     continue
-                cb = sim.SimConfig(top_k=30, rebalance=126, offsets=(0, 21, 42, 63), cost_bps=COST_BPS, trade_rate=1.0, regime_overlay=False,
+                cb = sim.SimConfig(top_k=30, rebalance=126, offsets=MOM30_OFFSETS, cost_bps=COST_BPS, trade_rate=1.0, regime_overlay=False,
                                    book=BookConfig(min_price=0.0, min_dollar_volume=0.0, max_per_sector=1000, inv_vol_blend=0.0, max_weight=1.0, vol_target=None, top_k=30))
                 r = sim.backtest(mk, c, None, cb)
             else:
@@ -475,7 +556,10 @@ def books_dir() -> Path:
 
 
 BOOKS = {"in_top20": "top-20 India model book (large+mid, production rules)", "in_ew250": "equal-weight large+mid universe (control)",
-         "in_nifty50": "Nifty 50 ETF (NIFTYBEES)"}
+         "in_nifty50": "Nifty 50 ETF (NIFTYBEES)",
+         "in_mom30": "momentum-30 rule (30 names, equal weight, rebalanced every 126 sessions)",
+         "in_blend": "50/50 model + momentum blend, top-20 production rules (post hoc: on trial)"}
+REBALANCE_EVERY = {"in_mom30": 126}             # other books: the first session of each month
 
 
 def _load_book(name: str) -> dict:
@@ -487,29 +571,41 @@ def _save_book(b: dict) -> None:
     (books_dir() / f"{b['name']}.json").write_text(json.dumps(b, indent=1, default=str))
 
 
-def run_books(cfg, xs: pl.DataFrame, meta: dict, prices: pl.DataFrame) -> list[str]:
-    """Seed / rebalance (first session of each month, partial trading 0.35 after seeding) / mark the India books."""
+def today_scores(xs: pl.DataFrame, pw_last: pl.DataFrame) -> pl.DataFrame:
+    """Today's momentum-30 score and the 50/50 blend score next to the live composite."""
+    mo = mom30(pw_last).select("ticker", mom30="score")
+    j = xs.join(mo, on="ticker", how="left")
+    z = lambda c: (pl.col(c) - pl.col(c).mean()) / (pl.col(c).std() + 1e-9)
+    return j.with_columns(blend=0.5 * z("composite") + 0.5 * z("mom30").fill_null(pl.col("mom30").min()))
+
+
+def run_books(cfg, xs: pl.DataFrame, meta: dict, prices: pl.DataFrame, pw_last: pl.DataFrame | None = None) -> list[str]:
+    """Seed / rebalance / mark the India books. Monthly books trade on the first session of a month (partial trading
+    0.35 after seeding for the model books); in_mom30 trades every 126 sessions. Prices are the NSE archive's."""
     last = prices["date"].max()
     p = dict(prices.filter(pl.col("date") == last).select("ticker", "adj_close").iter_rows())
-    bm = store(cfg).bronze / "benchmarks.parquet"
-    if bm.exists():
-        b = pl.read_parquet(bm).filter(pl.col("ticker") == "NIFTYBEES.NS").sort("date")
-        if b.height:
-            p["NIFTYBEES.NS"] = float(b["adj_close"][-1])
+    sx = today_scores(xs, pw_last) if pw_last is not None else xs.with_columns(mom30=pl.lit(None, pl.Float64), blend=pl.col("composite"))
+    top30 = sx.filter(pl.col("liq_rank") <= 200).drop_nulls("mom30").sort("mom30", descending=True).head(30)["ticker"].to_list()
     tg = {"in_top20": {r["ticker"]: r["target_weight"] for r in targets(xs, meta).iter_rows(named=True)},
           "in_ew250": {t: 1 / k for k in [xs.filter(pl.col("liq_rank") <= MID_CUT).height] for t in xs.filter(pl.col("liq_rank") <= MID_CUT)["ticker"].to_list()},
-          "in_nifty50": {"NIFTYBEES.NS": 1.0}}
+          "in_nifty50": {"NIFTYBEES.NS": 1.0},
+          "in_mom30": {t: 1 / len(top30) for t in top30} if top30 else {},
+          "in_blend": {r["ticker"]: r["target_weight"] for r in targets(sx.with_columns(composite=pl.col("blend")), meta).iter_rows(named=True)}}
     lines = []
     for name in BOOKS:
         b = _load_book(name)
         eq = b["cash"] + sum(q * p.get(t, b.get("last_px", {}).get(t, 0.0)) for t, q in b["holdings"].items())
-        month_start = not b["equity_log"] or b["equity_log"][-1]["date"][:7] != str(last)[:7]
+        if name in REBALANCE_EVERY:
+            lt = b["trades"][-1]["date"] if b["trades"] else None
+            month_start = lt is None or sum(1 for e in b["equity_log"] if e["date"] > lt) >= REBALANCE_EVERY[name]
+        else:
+            month_start = not b["equity_log"] or b["equity_log"][-1]["date"][:7] != str(last)[:7]
         if (b["created"] is None or month_start) and tg[name]:
             cur = {t: q * p.get(t, 0.0) / eq for t, q in b["holdings"].items()} if eq > 0 else {}
             names = sorted(set(cur) | set(tg[name]))
             cw = np.array([cur.get(t, 0.0) for t in names])
             tw = np.array([tg[name].get(t, 0.0) for t in names])
-            nw = tw if (b["created"] is None or name != "in_top20") else partial_rebalance(cw, tw, BookConfig())
+            nw = tw if (b["created"] is None or name not in ("in_top20", "in_blend")) else partial_rebalance(cw, tw, BookConfig())
             tv = float(np.abs(nw - cw).sum())
             eq -= eq * tv * COST_BPS / 1e4
             b["holdings"] = {t: float(nw[i] * eq / p[t]) for i, t in enumerate(names) if nw[i] > 1e-6 and p.get(t)}
@@ -543,5 +639,5 @@ def daily(cfg, retrain: bool = False, progress=print) -> dict:
             calibrate(cfg, name)
     xs = score(cfg, pw)
     xs, meta = cross_section(cfg, pw)
-    lines = run_books(cfg, xs, meta, load_prices(cfg))
+    lines = run_books(cfg, xs, meta, load_prices(cfg), pw.filter(pl.col("date") == pw["date"].max()))
     return {"as_of": meta["as_of"], "fetched": s["fetched"], "names": meta["names"], "books": lines, "meta": meta}

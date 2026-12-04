@@ -45,6 +45,9 @@ step 1800 python ops/research/guidance_2026_11.py refresh
 step 1800 ts india build --actions
 step 1800 ts india train
 step 5400 ts india honest
+# The full India backtest suite (strategies, sensitivity, survivorship, capacity, overfitting, forward Monte Carlo;
+# ~2 min): refreshes reports/alpha/india_backtests.json and the strategy scores the API replays.
+step 1800 python ops/research/india_backtests_2026_12.py
 echo "=== weekly retrain done fail=$FAIL $(date -Is) ===" >> "$LOG"
 tail -4 "$LOG"
 find $OPS/logs -name 'retrain-*.log' -mtime +60 -delete 2>/dev/null
