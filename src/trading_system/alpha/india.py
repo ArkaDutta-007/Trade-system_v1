@@ -256,13 +256,26 @@ def benchmarks(cfg, start: str = "2005-01-01") -> pl.DataFrame:
 
     import yfinance as yf
     warnings.filterwarnings("ignore")
-    x = yf.download(list(BENCH), start=start, auto_adjust=True, progress=False)["Close"]
+    path = store(cfg).bronze / "benchmarks.parquet"
+    schema = {"date": pl.Date, "ticker": pl.Utf8, "adj_close": pl.Float64}
+    old = pl.read_parquet(path) if path.exists() else pl.DataFrame(schema=schema)
     rows = []
-    for t in x.columns:
-        s = x[t].dropna()
-        rows += [(d.date(), t, float(v)) for d, v in s.items()]
-    out = pl.DataFrame(rows, schema={"date": pl.Date, "ticker": pl.Utf8, "adj_close": pl.Float64}, orient="row")
-    out.write_parquet(store(cfg).bronze / "benchmarks.parquet")
+    for attempt in range(3):
+        try:
+            x = yf.download(list(BENCH), start=start, auto_adjust=True, progress=False)["Close"]
+            rows = [(d.date(), t, float(v)) for t in x.columns for d, v in x[t].dropna().items()]
+        except Exception as e:  # noqa: BLE001 — Yahoo fails intermittently; fall back to what we have
+            logger.warning("benchmark download failed (attempt %d): %s", attempt + 1, e)
+        if rows:
+            break
+        time.sleep(5 * (attempt + 1))
+    new = pl.DataFrame(rows, schema=schema, orient="row")
+    # never lose history: a failed or partial download keeps the stored series (2026-12-05 the file was emptied)
+    out = pl.concat([old.join(new, on=["date", "ticker"], how="anti"), new]).sort("ticker", "date")
+    if out.height < old.height or out.filter(pl.col("ticker") == "^CRSLDX").height == 0:
+        logger.error("benchmark download incomplete (%d rows vs %d stored): keeping the stored file", out.height, old.height)
+        return old if old.height else out
+    out.write_parquet(path)
     return out
 
 

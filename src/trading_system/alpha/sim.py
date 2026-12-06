@@ -189,6 +189,10 @@ def benchmark_returns(mk: Market, prices: pl.DataFrame, dates: list[date]) -> np
     """Daily returns of a single series (``date, adj_close``) on ``dates`` (0 where it did not trade)."""
     s = prices.sort("date").with_columns(r=pl.col("adj_close") / pl.col("adj_close").shift(1) - 1).drop_nulls("r")
     m = dict(zip(s["date"].to_list(), s["r"].to_list()))
+    covered = sum(d in m for d in dates)
+    if not dates or covered < 0.8 * len(dates):
+        raise ValueError(f"benchmark series covers {covered} of {len(dates)} dates — refusing to score it as 0% "
+                         "(re-fetch it: `ts india honest` calls benchmarks())")
     return np.array([float(m.get(d, 0.0)) for d in dates])
 
 
