@@ -85,7 +85,8 @@ def build(market: str, cache: bool = False, log=print) -> pl.DataFrame:
             d = d.with_columns(alpha=pl.lit(0.0))
         d = d.with_columns(m=pl.col("base") + pl.col("alpha").fill_null(0.0))
         d = d.with_columns(z=(pl.col("r") - pl.col("m")) / pl.col("sig"))
-        zq = M.shape_walkforward(d, h, group="vol_dec", window=None if h >= 126 else 756, start_di=len(dates) - 1)
+        zq = M.shape_walkforward(d, h, group="vol_dec", window=None if h >= 126 else 756, start_di=len(dates) - 1,
+                                 centre=True)   # RESEARCH_FORECAST §7: the shape carries dispersion, not a second location
         t = d.filter(pl.col("date") == asof).join(zq, on=["date", "ticker"], how="inner")
         rf_h = float(np.log1p(rate) * h / 252)
         t = t.with_columns(*[(pl.col("m") + pl.col("sig") * pl.col(f"z_{c}")).alias(f"q{c}") for c in ZC])

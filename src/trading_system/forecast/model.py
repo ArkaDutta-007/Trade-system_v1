@@ -174,10 +174,11 @@ def location_walkforward(d: pl.DataFrame, comps: list[str], h: int, refit: int =
 # ── shape ────────────────────────────────────────────────────────────────────
 
 def shape_walkforward(d: pl.DataFrame, h: int, refit: int = 21, start_di: int = 756, window: int | None = 756,
-                      group: str = "vol_terc") -> pl.DataFrame:
+                      group: str = "vol_terc", centre: bool = False) -> pl.DataFrame:
     """Quantiles of the standardised residual z = (r − m)/σ, pooled over matured rows in the trailing ``window``
     sessions (``None``: all matured history — long horizons, where three years hold one or two independent draws),
-    separately per ``group``. Returns ``date, ticker, z_05 … z_95``."""
+    separately per ``group``. ``centre``: subtract each group's training mean of z first, so the shape carries
+    dispersion only and E[log return] stays the location (§7). Returns ``date, ticker, z_05 … z_95``."""
     zc = [f"z_{int(t * 100):02d}" for t in TAUS]
     last = int(d["di"].max())
     out = []
@@ -187,7 +188,10 @@ def shape_walkforward(d: pl.DataFrame, h: int, refit: int = 21, start_di: int = 
         te = d.filter((pl.col("di") >= s) & (pl.col("di") < s + refit))
         if tr.height < 5000 or te.height == 0:
             continue
-        q = tr.group_by(group).agg(*[pl.col("z").quantile(t, "linear").alias(c) for t, c in zip(TAUS, zc)])
+        q = tr.group_by(group).agg(*[pl.col("z").quantile(t, "linear").alias(c) for t, c in zip(TAUS, zc)],
+                                   pl.col("z").filter(pl.col("z").is_finite()).mean().alias("zbar"))
+        q = q.with_columns(*[pl.col(c) - pl.col("zbar") for c in zc]) if centre else q
+        q = q.drop("zbar")
         out.append(te.select("date", "ticker", group).join(q, on=group, how="left").drop(group))
     return pl.concat(out)
 

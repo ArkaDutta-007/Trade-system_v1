@@ -269,3 +269,56 @@ Columns:
 **For the next revision** (to be pre-registered and judged on data after 2026-12-04, not this holdout):
 - drop the drag's cross-sectional part at long horizons, or widen the upper tail for high-volatility names;
 - recalibrate India's 1-day slope.
+
+## 7. Amendment, 2026-12-07: centring the shape (written before the run)
+
+**Problem seen in the live output.** For 98% of US names at 3M–2Y the forecast median is above the forecast mean
+(AAPL 2Y: median +38%, mean +24%). India shows this for only 12% of names at 2Y. The mean is the location
+`m` = drift + drag (+ α), with the drift taken from the survivor-free index, with a log-normal correction. The quantiles
+are `m + σ·z_τ`, where `z_τ` are quantiles of past standardised residuals `z = (r − m)/σ`. In the US those
+residuals come from a panel of survivors (993 of 1,014 tickers trade to the end), which beat the index. So the shape
+carries a second, untested location term, the survivor premium, that the drift was built to avoid (§6.0 item 6).
+
+**Change tested.** `shape_walkforward(centre=True)` subtracts each group's training-window mean of `z` before
+taking quantiles. The shape then describes dispersion only, and E[log return] = `m`, as §3 defines the location.
+
+**Rule.** It is evaluated on the development window, 2014-01 → 2024-12, using only forecasts whose window has fully
+elapsed, at 21, 63, 126, 252 and 504 sessions, with location = drift + drag. The 2025–26 holdout is spent and is
+not used.
+- **Adopt in both markets** if India's mean pinball loss rises by no more than 0.5% at every one of these horizons
+  and its median hit rate (share of outcomes below the median) stays within ±0.02 of 0.50 or moves closer to it.
+  India is the gate because its panel includes delisted names, so its outcomes are unbiased.
+- **The US is reported, not gated.** Its outcomes are survivors', so they favour the uncentred shape by
+  construction.
+- **Expected:** India's mean `z` ≈ 0 (little change); the US mean `z` > 0 and rising with the horizon.
+
+### 7.1 Result (2026-12-07; `ops/research/forecast_shape_2026_12.py`, `reports/alpha/forecast_shape.json`)
+
+Development window, fully elapsed windows only, location = drift + drag; uncentred → centred:
+
+| | h | pinball | median hit | 80% coverage | mean z of outcomes |
+|---|---:|---|---|---|---:|
+| India | 21 | −0.9% | .490 → .495 | .794 → .799 | +0.02 |
+| India | 63 | −2.6% | .487 → .495 | .779 → .794 | +0.03 |
+| India | 126 | **−4.2%** | .426 → .512 | .783 → .812 | +0.04 |
+| India | 252 | **−3.6%** | .433 → .509 | .780 → .806 | +0.03 |
+| India | 504 | −2.0% | .458 → .492 | .768 → .789 | +0.06 |
+| US (survivors) | 21 | −0.2% | .509 → .483 | .787 → .786 | +0.04 |
+| US (survivors) | 63 | −0.3% | .518 → .465 | .785 → .780 | +0.08 |
+| US (survivors) | 126 | +1.1% | .529 → .451 | .766 → .752 | +0.13 |
+| US (survivors) | 252 | +2.9% | .538 → .424 | .758 → .731 | +0.21 |
+| US (survivors) | 504 | +7.4% | .556 → .365 | .761 → .702 | +0.34 |
+
+**Verdict: adopted in both markets** (`forecast/live.py`, `centre=True`).
+
+- **India passes at every horizon, and better than the rule required.** Accuracy improves by 0.9–4.2%, and the
+  median hit rate moves to within .012 of .50 everywhere. The uncentred median had been *too low* at 6M–1Y, because
+  the long-horizon shape pooled all history back to 2008, whose mean residual was negative.
+- **The US numbers behave as predicted.** The survivors' outcomes beat the index-based location by 0.04σ at 1M,
+  rising to 0.34σ at 2Y, so they reward the uncentred shape. Even so, the uncentred median was already too high on
+  survivors at 6M–2Y (hit .53–.56). Adding back the companies that failed can only push outcomes down, toward the
+  centred shape.
+- **Live effect** (`ts forecast term`, as of 2026-12-03). The share of US names whose median sits above the expected
+  return at 1M–2Y falls from 91–100% to 0–5%. The typical 2Y median goes from +33.5% to +10.0%, against an expected
+  +23.7%: the lognormal gap at about 45% two-year volatility. The cone no longer shows a survivor premium that the
+  drift was built to exclude.

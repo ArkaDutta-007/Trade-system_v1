@@ -86,6 +86,27 @@ def test_shape_quantiles_come_from_matured_residuals_only():
     assert abs(float(blk(a)["z_90"][0]) - 1.2816) < 0.05
 
 
+def test_centred_shape_removes_each_groups_mean_and_keeps_its_dispersion():
+    """RESEARCH_FORECAST §7: with ``centre`` the shape's training mean is 0 per group, so the location alone sets
+    E[log return]; the spread between quantiles is unchanged."""
+    rng = np.random.default_rng(5)
+    n = 1000 * 30
+    g = np.where(np.arange(n) % 2 == 0, "a", "b")
+    z = np.where(g == "a", rng.normal(0.4, 1.0, n), rng.normal(-0.3, 2.0, n))
+    d = pl.DataFrame({"date": [date(2010, 1, 1) + timedelta(days=i // 30) for i in range(n)], "ticker": [f"T{i % 30}" for i in range(n)],
+                      "di": np.arange(n) // 30, "g": g, "z": z})
+    kw = dict(refit=100, start_di=900, window=800, group="g")
+    raw, cen = M.shape_walkforward(d, 5, **kw), M.shape_walkforward(d, 5, centre=True, **kw)
+    gg = d.select("date", "ticker", "g")
+    raw, cen = raw.join(gg, on=["date", "ticker"]), cen.join(gg, on=["date", "ticker"])
+    for grp, mu, sd in (("a", 0.4, 1.0), ("b", -0.3, 2.0)):
+        r, c = raw.filter(pl.col("g") == grp), cen.filter(pl.col("g") == grp)
+        assert abs(float(r["z_50"].mean()) - mu) < 0.1 * sd
+        assert abs(float(c["z_50"].mean())) < 0.05 * sd                                   # symmetric: median ≈ mean = 0
+        assert np.allclose((r["z_90"] - r["z_10"]).to_numpy(), (c["z_90"] - c["z_10"]).to_numpy())
+        assert abs(float((c["z_90"] - c["z_10"]).mean()) - 2 * 1.2816 * sd) < 0.1 * sd
+
+
 def test_term_structure_and_horizon_picks(monkeypatch):
     from trading_system.api.markets import View
     v = object.__new__(View)
