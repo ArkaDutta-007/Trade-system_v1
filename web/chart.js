@@ -95,6 +95,10 @@ function drawChart(x) {
   // support / resistance
   if (C.show.lv) for (const [p, n, k] of x.lv || []) if (p > lo && p < hi)
     g.push(`<line x1="${L}" x2="${X(0)}" y1="${Y(p)}" y2="${Y(p)}" class="${k === "support" ? "sup" : "res"}"/><text x="${X(0) - 4}" y="${Y(p) - 3}" class="lbl" text-anchor="end">${k === "support" ? "S" : "R"} ${fmtP(p)} ×${n}</text>`);
+  // no level on one side: the nearest single swing point there, fainter (a chart reader's fallback; not a level)
+  if (C.show.lv) [[x.sup, x.sw?.[0], "sup"], [x.res, x.sw?.[1], "res"]].forEach(([lv, p, cl]) => {
+    if (lv == null && p != null && p > lo && p < hi)
+      g.push(`<line x1="${L}" x2="${X(0)}" y1="${Y(p)}" y2="${Y(p)}" class="${cl} swing"/><text x="${X(0) - 4}" y="${Y(p) - 3}" class="lbl" text-anchor="end">swing ${cl === "sup" ? "low" : "high"} ${fmtP(p)}</text>`); });
   // volume + candles
   for (const b of bs) {
     const xx = X(b.s) - (wk ? bw / 2 + ((X(b.s) - X(b.s0)) / 2) : bw / 2), up = b.c >= b.o;
@@ -165,7 +169,10 @@ function rng(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6d2b7
 function returnsOf(x) { const c = x.c.filter((v) => v != null); const r = []; for (let i = 1; i < c.length; i++) r.push(Math.log(c[i] / c[i - 1])); return r; }
 function driftOf(x, mode) { if (mode === "zero") return 0; const r = returnsOf(x);
   if (mode === "historical") return r.reduce((a, b) => a + b, 0) / r.length;
-  const f = (x.fc || []).find((q) => q[0] === 21); return f ? Math.log1p(f[1]) / 21 : 0; }
+  // the log drift whose paths carry the forecast's 1-month E[r]: log(1 + E)/21 − ½σ² (as technical/sim.py log_drift)
+  const f = (x.fc || []).find((q) => q[0] === 21); if (!f || f[1] == null) return 0;
+  const mu = r.reduce((a, b) => a + b, 0) / r.length, v = r.reduce((a, b) => a + (b - mu) ** 2, 0) / r.length;
+  return Math.log1p(f[1]) / 21 - 0.5 * v; }
 function simTrigger(x, o) {   // o: {dir, trig: [level, slope] | null, stop, target, wait, hold, drift, n, seed}
   const r0 = returnsOf(x), mu = r0.reduce((a, b) => a + b, 0) / r0.length, r = r0.map((v) => v - mu + o.drift), T = r.length;
   const U = rng(o.seed || 7), steps = (o.trig ? o.wait : 0) + o.hold, price = x.c.at(-1);
@@ -252,12 +259,13 @@ function simForm(x) {
       <label>Trigger <input id="tsT" type="number" step="any" value="${(+lvl).toPrecision(5)}"></label></div>
     <div class="row3"><label>Stop <input id="tsS" type="number" step="any" value="${p ? (+p.stop).toPrecision(5) : (x.c.at(-1) * (1 - 0.08 * d)).toPrecision(5)}"></label>
       <label>Target <input id="tsG" type="number" step="any" value="${p ? (+p.tgt).toPrecision(5) : (x.c.at(-1) * (1 + 0.15 * d)).toPrecision(5)}"></label>
-      <label>Drift <select id="tsM"><option value="model">model forecast</option><option value="historical">own 2-year mean</option><option value="zero">zero</option></select></label></div>
+      <label>Drift <select id="tsM"><option value="model">model forecast</option><option value="zero">zero</option><option value="historical">own 2-year mean (overstates)</option></select></label></div>
     <div class="row3"><label>Wait for trigger (sessions) <input id="tsW" type="number" value="${wait}" min="1" max="120"></label>
       <label>Hold at most (sessions) <input id="tsH" type="number" value="${hold}" min="5" max="252"></label>
       <label>Paths <input id="tsN" type="number" value="5000" min="500" max="50000" step="500"></label></div>
     <button type="submit">Run simulation</button>
-    <p class="hint">Block bootstrap of this stock's own last two years of daily returns, re-centred on the chosen drift; trigger, stop and target are judged on closes. The fan on the chart shows the 10/50/90th percentile paths.</p>
+    <p class="hint">Block bootstrap of this stock's own last two years of daily returns, re-centred on the chosen drift; trigger, stop and target are judged on closes. The fan on the chart shows the 10/50/90th percentile paths.
+      Tested on 204,000 past setups (US 1997–2026, India 2010–2026): with zero drift the predicted target-first odds matched what happened to within a point (India 29% vs 29%, US 32% vs 32%); the own 2-year mean overstated bullish targets by 5–9 points. No pattern beat the odds its volatility and drift alone implied.</p>
     <div id="tsOut"></div></form>`;
 }
 function chartCard(x) {
@@ -268,10 +276,11 @@ function chartCard(x) {
     <div class="row ctool">${Object.entries(TF).map(([k, v]) => `<button class="ghost tf ${C.tf === v ? "on" : ""}" data-tf="${v}">${k}</button>`).join("")}
       <span class="sp"></span>${[["cone", "forecast"], ["pat", "patterns"], ["lv", "levels"]].map(([k, t]) => `<label class="tg"><input type="checkbox" data-sh="${k}" ${C.show[k] ? "checked" : ""}> ${t}</label>`).join("")}</div>
     <div class="cwrap">${drawChart(x)}</div>
-    <p class="hint">Daily candles (weekly at 1Y/2Y), log scale. Shaded: the forecast's 50/80/90% ranges for the next ${Object.keys(TF).find((k) => TF[k] === C.tf)}; dashed: median, dotted: expected. ${(x.fc || []).some((q) => q[0] <= C.tf && q[0] >= 21 && !q[9]) ? "At these windows the forecast has no stock-specific view (market drift)." : ""}</p>
+    <p class="hint">Daily candles (weekly at 1Y/2Y), log scale. Shaded: the forecast's 50/80/90% ranges for the next ${Object.keys(TF).find((k) => TF[k] === C.tf)}; dashed: median, dotted: expected. ${(x.fc || []).some((q) => q[0] <= C.tf && q[0] >= 21 && !q[9]) ? "At these windows the forecast has no stock-specific view (market drift)." : ""}
+      ${!(x.fc || []).length ? `<b>No forecast cone:</b> the ${S.market === "in" ? "India forecaster was tested on the 250 most liquid names and this one is outside them" : "forecaster has no row for this name today"}; the simulator's "model forecast" drift is zero here.` : ""}</p>
     <div class="two"><div><h3>Buy / sell weighting</h3>${gauge(x.sc)}</div><div><h3>Reasons</h3>${reasonsHTML(x)}
       ${S.mode === "live" && !(x.rs && x.rs.groups) ? `<button id="btnRs" class="ghost">Write detailed reasons (language model)</button>` : ""}</div></div>
-    <h3>Chart patterns <small>(support ${fmtP(x.sup)} · resistance ${fmtP(x.res)} · ATR ${fmtP(x.atr)})</small></h3>${patternsHTML(x)}
+    <h3>Chart patterns <small>(support ${x.sup != null ? fmtP(x.sup) : x.sw?.[0] != null ? "none · swing low " + fmtP(x.sw[0]) : "none"} · resistance ${x.res != null ? fmtP(x.res) : x.sw?.[1] != null ? "none · swing high " + fmtP(x.sw[1]) : "none"} · ATR ${fmtP(x.atr)})</small></h3>${patternsHTML(x)}
     ${simForm(x)}</div>`;
 }
 function mountChart(el, x) {

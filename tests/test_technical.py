@@ -83,3 +83,80 @@ def test_levels_split_support_and_resistance():
     lv = C.levels(C.Pivots(h, lo, a, 2.0), c, a, len(c) - 1)
     sup, res = C.nearest(lv, c[-1])
     assert sup and res and abs(sup["price"] - 99.4) < 1.5 and abs(res["price"] - 110.6) < 1.5
+
+
+# ── trigger simulator ────────────────────────────────────────────────────────
+from trading_system.technical import sim as SM  # noqa: E402
+
+
+def _reference_sim(r, price, d, trigger, stop, target, wait, hold, drift, n, seed):
+    """The original per-path loop, kept as the specification of the vectorised version."""
+    steps = (wait if trigger else 0) + hold
+    P = price * np.exp(SM.paths(r, n, steps, drift, seed=seed))
+    if trigger:
+        hit = d * (P[:, :wait] - (trigger[0] + trigger[1] * np.arange(1, wait + 1))) > 0
+        trig = hit.any(1)
+        t_in = np.where(trig, hit.argmax(1) + 1, -1)
+    else:
+        trig, t_in = np.ones(n, bool), np.zeros(n, np.int64)
+    out, ret, days = [], [], []
+    for i in np.flatnonzero(trig):
+        e = t_in[i]
+        entry = P[i, e - 1] if e > 0 else price
+        seg = P[i, e:e + hold]
+        tg, sp = np.flatnonzero(d * (seg - target) >= 0), np.flatnonzero(d * (seg - stop) <= 0)
+        jt, js = (tg[0] if len(tg) else hold), (sp[0] if len(sp) else hold)
+        o, j = ("target", jt) if jt < js else ("stop", js) if js < hold else ("time", len(seg) - 1)
+        out.append(o), ret.append(d * (seg[j] / entry - 1)), days.append(j + 1)
+    out = np.array(out)
+    return {"p_trigger": float(trig.mean()) if trigger else 1.0, "p_target": float((out == "target").mean()),
+            "p_stop": float((out == "stop").mean()), "p_time": float((out == "time").mean()), "mean_ret": float(np.mean(ret)),
+            "median_days": float(np.median(days))}
+
+
+def test_vectorised_sim_matches_the_loop():
+    rng = np.random.default_rng(1)
+    r = rng.standard_t(4, 500) * 0.015
+    cases = [(100.0, 1, None, 92.0, 115.0, 20, 63, 0.0), (100.0, -1, None, 108.0, 85.0, 20, 40, 0.0003),
+             (100.0, 1, (103.0, 0.05), 96.0, 118.0, 25, 63, 0.0002), (50.0, -1, (48.0, -0.02), 52.5, 41.0, 10, 30, -0.0001)]
+    for price, d, trig, stop, tgt, wait, hold, drift in cases:
+        a = SM.trigger_sim(r, price, d, trig, stop, tgt, wait=wait, hold=hold, drift=drift, n=1500, seed=7)
+        b = _reference_sim(r, price, d, trig, stop, tgt, wait, hold, drift, 1500, 7)
+        for k, v in b.items():
+            assert abs(a[k] - v) < 1e-12, (k, a[k], v)
+
+
+def test_sim_probabilities_are_coherent():
+    r = np.random.default_rng(2).normal(0, 0.02, 500)
+    s = SM.trigger_sim(r, 100.0, 1, None, 100 / 1.1, 110.0, hold=63, n=4000, seed=3)
+    assert abs(s["p_target"] + s["p_stop"] + s["p_time"] - 1) < 1e-12
+    # levels symmetric in log terms, zero drift: target-first and stop-first about equally likely
+    assert abs(s["p_target"] - s["p_stop"]) < 0.05
+    wide = SM.trigger_sim(r, 100.0, 1, None, 70.0, 130.0, hold=63, n=4000, seed=3)
+    assert wide["p_time"] > s["p_time"]
+
+
+def test_log_drift_makes_paths_carry_the_forecast_expected_return():
+    rng = np.random.default_rng(2)
+    r = rng.normal(0, 0.025, 503)                                    # ~40%/yr volatility
+    for e in (0.0, 0.01, 0.03, -0.02):
+        d = SM.log_drift(e, 21, r)
+        sim_e = float(np.mean(np.exp(SM.paths(r, 40_000, 21, d, block=1.0, seed=1)[:, -1])) - 1)
+        assert abs(sim_e - e) < 0.003, (e, sim_e)
+        assert d < np.log1p(e) / 21                                  # the naive drift is higher by ½σ²
+    assert SM.log_drift(None, 21, r) == 0.0 and SM.log_drift(float("nan"), 21, r) == 0.0
+
+
+def test_swing_fallback_names_the_nearest_single_pivot_when_no_level():
+    # one high at 130, then a slide to ~100: no price above turned the stock twice, so no resistance level
+    h, lo, c = path([(0, 100), (30, 130), (60, 112), (90, 100)], noise=0.05)
+    a = C.atr(h, lo, c)
+    piv, t = C.Pivots(h, lo, a, 2.0), len(c) - 1
+    _, res = C.nearest(C.levels(piv, c, a, t), c[t])
+    below, above = C.swing_beyond(piv, c, t)
+    assert res is None and above is not None and 125 < above < 135
+    from trading_system.technical import view as V
+    x = {"c": list(c), "sup": None, "res": None, "sw": [below, above]}
+    txt = V._no_level(x, 1, "above", "$")
+    assert txt.startswith("no level above") and f"${above:.4g}" in txt and "undefined" not in txt
+    assert "no swing point below" in V._no_level({"c": [1.0], "sw": [None, None]}, 0, "below")

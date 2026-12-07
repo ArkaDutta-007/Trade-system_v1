@@ -11,6 +11,7 @@ import json
 import math
 import sys
 import time
+import zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -21,6 +22,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "src"))
 from trading_system.technical import core as C  # noqa: E402
 from trading_system.technical import patterns as PT  # noqa: E402
+from trading_system.technical import sim as SM  # noqa: E402
 
 OUT = REPO / "data/gold/technical"
 REP = REPO / "reports/alpha/technical.json"
@@ -117,6 +119,99 @@ def study(markets):
         e.drop("in_uni").write_parquet(OUT / f"events_{m}.parquet")
         cp.drop("in_uni").write_parquet(OUT / f"inputs_{m}.parquet")
         print(f"{m}: {e.height:,} in-universe events, {cp.height:,} month-end input rows ({time.time() - t0:.0f}s)", flush=True)
+
+
+CAL_COLS = ["ticker", "date", "type", "dir", "outcome", "bars", "vol", "pt0", "ps0", "pm0", "pt1", "ps1", "pm1"]
+
+
+def one_calib(args) -> list:
+    """§3: the simulator's probabilities at every triggered setup of one name (a 1-in-``keep`` sample by hash)."""
+    tk, d, h, lo, c, keep = args
+    n = len(c)
+    if n < WARM + 70:
+        return []
+    a = C.atr(h, lo, c)
+    ev, _, _ = PT.walk(h, lo, c, a, C.Pivots(h, lo, a, 2.0), WARM, n - 1)
+    lc = np.log(c)
+    rows = []
+    for e in ev:
+        t = e["entry"]
+        if t < 504 or zlib.crc32(f"{tk}{t}".encode()) % keep:
+            continue
+        res = PT.resolve(c, e)
+        if res["outcome"] == "open":
+            continue
+        r = np.diff(lc[t - 503:t + 1])
+        sims = [SM.trigger_sim(r, float(c[t]), int(e["dir"]), None, float(e["stop"]), float(e["target"]), hold=63,
+                               drift=dr, n=2000, seed=t) for dr in (0.0, float(r.mean()))]
+        rows.append((tk, d[t], e["type"], int(e["dir"]), res["outcome"], int(res["bars"]), float(r.std() * math.sqrt(252)),
+                     *[x for s in sims for x in (s["p_target"], s["p_stop"], s["p_time"])]))
+    return rows
+
+
+def calib(markets):
+    for m in markets:
+        t0 = time.time()
+        p = load(m)
+        keep = 3 if m == "us" else 1
+        jobs = [(tk, g["date"].to_list(), g["h"].to_numpy(), g["l"].to_numpy(), g["c"].to_numpy(), keep)
+                for (tk,), g in p.partition_by("ticker", as_dict=True).items()]
+        rows = []
+        with ProcessPoolExecutor(14) as ex:
+            for k, r in enumerate(ex.map(one_calib, jobs, chunksize=4)):
+                rows += r
+                if k % 500 == 0:
+                    print(f"  {m} {k}/{len(jobs)} names, {len(rows):,} events ({time.time() - t0:.0f}s)", flush=True)
+        e = pl.DataFrame(rows, schema=CAL_COLS, orient="row").join(p.select("date", "ticker", "in_uni"), on=["date", "ticker"],
+                                                                   how="left").filter("in_uni").drop("in_uni")
+        e.write_parquet(OUT / f"calib_{m}.parquet")
+        print(f"{m}: {e.height:,} in-universe events simulated ({time.time() - t0:.0f}s)", flush=True)
+
+
+def calib_report() -> dict:
+    out = {}
+    for m in ("in", "us"):
+        f = OUT / f"calib_{m}.parquet"
+        if not f.exists():
+            continue
+        e = pl.read_parquet(f).with_columns(
+            yt=(pl.col("outcome") == "target").cast(pl.Float64), ys=(pl.col("outcome") == "stop").cast(pl.Float64),
+            ym=(pl.col("outcome") == "time").cast(pl.Float64), win=pl.when(pl.col("date").dt.year() <= SPLIT).then(pl.lit("dev")).otherwise(pl.lit("test")))
+        clim = e.filter(pl.col("win") == "dev").group_by("type", "dir").agg(ct=pl.col("yt").mean(), cs=pl.col("ys").mean(), cm=pl.col("ym").mean())
+        e = e.join(clim, on=["type", "dir"], how="left")
+        res = {}
+        for w in ("dev", "test"):
+            x = e.filter(pl.col("win") == w)
+            bc = float(x.select(((pl.col("ct") - pl.col("yt")) ** 2 + (pl.col("cs") - pl.col("ys")) ** 2 + (pl.col("cm") - pl.col("ym")) ** 2).mean()).item())
+            r = {"events": x.height, "realised": {k: float(x[c].mean()) for k, c in (("target", "yt"), ("stop", "ys"), ("time", "ym"))},
+                 "brier_climatology": bc}
+            for v, nm in (("0", "zero_drift"), ("1", "own_mean_drift")):
+                b = float(x.select(((pl.col(f"pt{v}") - pl.col("yt")) ** 2 + (pl.col(f"ps{v}") - pl.col("ys")) ** 2
+                                    + (pl.col(f"pm{v}") - pl.col("ym")) ** 2).mean()).item())
+                rel = (x.with_columns(bin=(pl.col(f"pt{v}") * 10).floor().clip(0, 9)).group_by("bin")
+                       .agg(pl.len().alias("n"), pl.col(f"pt{v}").mean().alias("pred"), pl.col("yt").mean().alias("real")).sort("bin"))
+                r[nm] = {"predicted": {k: float(x[f"{c}{v}"].mean()) for k, c in (("target", "pt"), ("stop", "ps"), ("time", "pm"))},
+                         "brier": b, "skill_vs_climatology": 1 - b / bc, "reliability": rel.to_dicts()}
+            res[w] = r
+            z = r["zero_drift"]
+            print(f"{m} {w:4s} n={x.height:7,d} | target real {r['realised']['target']:.3f} pred {z['predicted']['target']:.3f} "
+                  f"(own-mean {r['own_mean_drift']['predicted']['target']:.3f}) | stop real {r['realised']['stop']:.3f} pred "
+                  f"{z['predicted']['stop']:.3f} | Brier sim {z['brier']:.4f} vs clim {bc:.4f} (skill {z['skill_vs_climatology']:+.3f}; "
+                  f"own-mean {r['own_mean_drift']['skill_vs_climatology']:+.3f})")
+        pats = {}
+        e = e.with_columns(gap=pl.col("yt") - pl.col("pt0"))
+        for (ty, dr), g in e.group_by("type", "dir"):
+            dv, ts = clustered(g.filter(pl.col("win") == "dev"), "gap"), clustered(g.filter(pl.col("win") == "test"), "gap")
+            beats = dv[0] > 0 and dv[1] > 2 and ts[0] > 0 and ts[1] > 1
+            pats[f"{ty}:{dr}"] = {"dev_gap": dv[0], "dev_t": dv[1], "test_gap": ts[0], "test_t": ts[1], "beats_volatility": beats}
+        res["patterns"] = pats
+        good = [k for k, v in pats.items() if v["beats_volatility"]]
+        print(f"{m}: patterns that beat their volatility-implied target odds (dev t>2, test t>1): {good or 'none'}")
+        out[m] = res
+    rep = json.loads(REP.read_text()) if REP.exists() else {}
+    rep["calibration"] = out
+    REP.write_text(json.dumps(rep, indent=1, default=str))
+    return out
 
 
 def clustered(df: pl.DataFrame, col: str) -> tuple[float, float, int]:
@@ -227,7 +322,7 @@ def forecast_input(m: str) -> dict:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=["study", "report"])
+    ap.add_argument("stage", choices=["study", "report", "calib", "calib_report"])
     ap.add_argument("--market", nargs="*", default=["in", "us"])
     a = ap.parse_args()
-    study(a.market) if a.stage == "study" else report()
+    {"study": lambda: study(a.market), "report": report, "calib": lambda: calib(a.market), "calib_report": calib_report}[a.stage]()

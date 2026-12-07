@@ -83,3 +83,5 @@ table.pats tr.on td { background: var(--chip); } .chip.pos { color: var(--up); }
 .kpis.sim { flex-wrap: wrap; } .tsim { margin-top: .8rem; } svg.hist { display: block; font: 11px var(--mono); } .hist .ax { fill: var(--muted); } .hist .now { stroke: var(--muted); stroke-dasharray: 2 3; }
 #patForm { margin-top: .8rem; }
 .tracks .sep { align-self: center; color: var(--muted); padding: 0 .2rem; }
+
+.chart line.swing { stroke-dasharray: 2 4; opacity: .55; }

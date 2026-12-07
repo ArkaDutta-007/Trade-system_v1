@@ -118,7 +118,7 @@ def build(market: str, llm_top: int = 0, llm_names: set[str] | None = None, log=
             k0 += int(jump[-1]) + 1
         r = np.diff(np.log(c[k0:]))
         f1m = next((x for x in fc.get(tk, []) if x[0] == 21), None)
-        drift = float(np.log1p(f1m[1]) / 21) if f1m and f1m[1] is not None else 0.0
+        drift = SM.log_drift(f1m[1] if f1m else None, 21, r)   # paths carry the forecast's 1-month E[r]
         recent = {}
         for e in ev:   # one triggered setup per pattern and direction: the latest
             k = (e["setup"].type, e["setup"].dir)
@@ -151,6 +151,7 @@ def build(market: str, llm_top: int = 0, llm_names: set[str] | None = None, log=
             "v": [r4(x) for x in v[k0:]],
             "atr": r4(a[t]), "lv": [[r4(x["price"]), x["touches"], x["kind"]] for x in lv],
             "sup": r4(sup["price"]) if sup else None, "res": r4(res["price"]) if res else None,
+            "sw": [r4(q) if q is not None else None for q in C.swing_beyond(piv, c, t)],   # single swing low / high
             "pat": pats, "fc": fc.get(tk, []), "inp": {k: r4(x) for k, x in inp.items()}}
         rows.append({"ticker": tk, **{k: (x if x is not None and np.isfinite(x) else None) for k, x in inp.items()},
                      "forecast": next((x[-1] for x in fc.get(tk, []) if x[0] == 21 and x[-2]), None)})
@@ -225,12 +226,23 @@ def _score(market: str, names: dict, df: pl.DataFrame, wts: dict, st: dict) -> N
                                                "q5_q1_t": ct.get("q5_minus_q1_t")}}
 
 
+def _no_level(x: dict, i: int, side: str, cur: str = "") -> str:
+    """Words for a missing support (i = 0) / resistance (i = 1): no price on that side turned the stock twice in two
+    years, so name the nearest single swing point instead — a null here came back from the model as 'undefined'."""
+    sw = (x.get("sw") or [None, None])[i]
+    tail = (f"; the nearest single swing point {side} is {cur}{sw:.4g} ({(sw / x['c'][-1] - 1) * 100:+.1f}%)" if sw
+            else f"; no swing point {side} the price in two years")
+    return f"no level {side} (no price {side} turned the stock twice in two years){tail}"
+
+
 def facts(market: str, x: dict, as_of: str) -> dict:
     cur = "₹" if market == "in" else "$"
     hz = {1: "1 day", 5: "1 week", 21: "1 month", 63: "3 months", 126: "6 months", 252: "1 year", 504: "2 years"}
     return {"ticker": x["t"], "market": "India (NSE)" if market == "in" else "US", "as_of": as_of, "currency": cur,
             "last_close": x["c"][-1], "atr_daily": x["atr"],
-            "support": x.get("sup"), "resistance": x.get("res"), "levels": x["lv"],
+            # a missing level is stated in words: a bare null came back from the model as "resistance is undefined"
+            "support": x.get("sup") or _no_level(x, 0, "below"), "resistance": x.get("res") or _no_level(x, 1, "above"),
+            "levels": x["lv"],
             "buy_sell": x.get("sc"), "technical_inputs": x["inp"],
             "forecast": [{"window": hz[f[0]], "expected_return": f[1], "range80": [f[3], f[7]], "median": f[5],
                           "stock_specific_view": f[9]} for f in x["fc"]],
@@ -291,7 +303,7 @@ def template(market: str, x: dict) -> dict:
         else:
             txt = f"{p['name'].capitalize()} ({side}) {('hit its target' if p['st'] == 'target' else 'hit its stop' if p['st'] == 'stop' else 'triggered')} — target {cur}{p['tgt']:.4g}, stop {cur}{p['stop']:.4g}."
             (up if p["dir"] > 0 else dn).append(txt + sm + rec)
-    if x.get("sup"):
-        watch.append(f"Nearest support {cur}{x['sup']:.4g} ({(x['sup'] / c - 1) * 100:+.1f}%), resistance "
-                     + (f"{cur}{x['res']:.4g} ({(x['res'] / c - 1) * 100:+.1f}%)." if x.get("res") else "none overhead within two years."))
+    lvl = lambda k, i, side: (f"{cur}{x[k]:.4g} ({(x[k] / c - 1) * 100:+.1f}%)" if x.get(k)   # noqa: E731
+                              else _no_level(x, i, side, cur))
+    watch.append(f"Nearest support {lvl('sup', 0, 'below')}; resistance {lvl('res', 1, 'above')}.")
     return {"by": "template", "groups": {"why it could go up": up, "why it could go down": dn, "what to watch": watch}}

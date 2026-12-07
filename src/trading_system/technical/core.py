@@ -127,6 +127,15 @@ def levels(piv: Pivots, c: np.ndarray, a: np.ndarray, t: int, lookback: int = 50
     return out[:max_levels]
 
 
+def swing_beyond(piv: Pivots, c: np.ndarray, t: int, lookback: int = 504) -> tuple[float | None, float | None]:
+    """The nearest single confirmed swing point below and above today's close in the last ``lookback`` bars: what a
+    chart reader uses when no level (≥ 2 touches) lies on that side. Display only — not a model input."""
+    m = piv.upto(t)
+    p = piv.p[:m][piv.i[:m] >= t - lookback]
+    lo, hi = p[p < c[t]], p[p >= c[t]]
+    return (float(lo.max()) if len(lo) else None), (float(hi.min()) if len(hi) else None)
+
+
 def nearest(lv: list[dict], price: float) -> tuple[dict | None, dict | None]:
     sup = max((x for x in lv if x["price"] < price), key=lambda x: x["price"], default=None)
     res = min((x for x in lv if x["price"] >= price), key=lambda x: x["price"], default=None)

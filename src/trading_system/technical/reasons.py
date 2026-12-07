@@ -17,7 +17,9 @@ SYSTEM = (
     "chart pattern, say what its historical record in this market was (the 'history' facts: verdict, average excess "
     "return, target-hit rate) — if the verdict is 'no edge', say plainly that the pattern has not paid off historically. "
     "Mention the simulation's trigger, target and stop probabilities. End 'What to watch' with the exact trigger and stop "
-    "levels. Plain English, no hype.")
+    "levels. When a support or resistance fact says there is no level, say so in those words (for example 'no "
+    "resistance level overhead; the nearest swing high is ...'); never write 'undefined', 'null' or 'None'. "
+    "Plain English, no hype.")
 
 
 def llm_bullets(market: str, ticker: str, as_of: str, facts: dict, timeout: int = 60) -> dict | None:

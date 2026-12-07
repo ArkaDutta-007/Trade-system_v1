@@ -152,3 +152,78 @@ With the forecast layer added, the India weighting is dominated by a component w
   but it would need a fresh test window to judge.
 - Volume confirmation of breakouts is not used.
 - The US sample is survivors only.
+
+## 3. Are the simulator's probabilities calibrated? Pre-registration (2026-12-07, before the run)
+
+The site's trigger simulator turns a setup's stop and target into probabilities: target first, stop first, time
+exit. They come from a block bootstrap of the stock's own last two years of returns. This section asks whether
+those probabilities matched what happened.
+
+**Sample.**
+- Every in-universe event from §2 in India, and a deterministic one-in-three sample in the US.
+- At the trigger close, simulate with the stock's prior 503 daily returns (2,000 paths, 63-session hold, close-based
+  exits, as on the site).
+- Exclude outcomes still open at the data's end.
+
+**Drifts.** Zero, and the stock's own prior two-year mean (the site's "historical" option). The site's default,
+"model", has no history before 2025, so it is not tested.
+
+**Measures, by market and window** (development ≤ 2018, test 2019 →):
+- mean predicted vs realised rates for target, stop and time;
+- the multi-class Brier score and its skill against climatology, where climatology is the pattern type's
+  development-window outcome shares;
+- reliability in deciles of predicted target probability.
+
+**Pattern edge in probability terms.** Realised target rate minus the zero-drift predicted rate, per pattern and
+direction, with a month-clustered t. A pattern "beats its volatility" if the gap is > 0 with t > 2 in development
+and the same sign with t > 1 in test.
+
+**Rule.** Nothing is tuned on the test window. If the default drift is miscalibrated in development by more than
+5 percentage points on target-first, the site will say so next to the simulator. Any fix is reported with its
+test-window result.
+
+### 3.1 Results (2026-12-07; `technical_2026_12.py calib` → `calib_report`, `reports/alpha/technical.json` "calibration")
+
+204,214 simulated setups: India 103,663 (2010-01 → 2026-12) and US 100,551 (1996-12 → 2026-12, a one-in-three
+sample). Each setup used 2,000 paths, its own prior 503 returns and a 63-session hold. Outcomes still open were excluded.
+
+| | n | target first: realised / zero drift / own mean | stop first: realised / zero / own | Brier skill vs pattern climatology: zero / own |
+|---|---:|---|---|---|
+| India dev (≤ 2018) | 54,799 | **.292** / .294 / .318 | .471 / .500 / .481 | **+4.7%** / +1.4% |
+| India test (2019 →) | 48,864 | **.303** / .305 / .329 | .494 / .506 / .489 | **+5.6%** / +2.4% |
+| US dev | 64,806 | **.316** / .319 / .348 | .514 / .516 / .495 | **+1.6%** / −0.1% |
+| US test | 35,745 | **.309** / .316 / .339 | .534 / .517 / .500 | **+3.9%** / +1.4% |
+
+**Calibration.**
+- **Zero drift is calibrated on average.** Target-first is within 0.7 points everywhere, and within 3 points in
+  predicted-probability deciles 2–8. Two ends are off:
+  - The lowest decile is under-predicted (4–5% predicted vs 5–7% realised): fat tails reach a distant target more
+    often than the bootstrap allows.
+  - The top deciles (targets very close to entry) are over-confident in India's development window (84% → 74%,
+    97% → 91%). Elsewhere they are within 5 points (US test 84% → 89%).
+- **The own 2-year mean over-predicts targets**, by 2.4–3.2 points overall and by 5–9 points on bullish setups, and
+  its top deciles are over-confident (45% predicted, 37–40% realised). The past two years' drift fades.
+- **The pre-registered rule is not triggered.** No tested drift is off by more than 5 points overall in development.
+  The site now says which drift was calibrated and that the own-mean option overstates (chart.js simulator hint;
+  "historical" is relabelled "own 2-year mean (overstates)").
+
+**Patterns versus volatility (pre-registered measure, zero drift).**
+- **India: none beats its volatility.** Most gaps are negative in test (double top −8.1 points, t −3.6). Setups reach
+  their target *less* often than a random walk with the same volatility would.
+- **US: rectangle (long), double bottom and falling wedge pass the rule** (dev +5.3/+3.0/+4.6 points, t 2.6/2.5/3.0;
+  test +4.0/+2.6/+6.6, t 1.6/1.7/3.1).
+
+**Post-hoc check (not pre-registered, so it decides nothing on its own): the US passes are drift.**
+- **Every US bearish mirror fails by a similar amount:** rectangle short −5.8, double top −8.7, rising wedge −5.5.
+  That is the signature of the panel's upward drift (survivors), not of a pattern.
+- **Against the stock's own prior 2-year drift, no US pattern beats its volatility.** Falling wedge is dev −0.5
+  points (t −0.3) and test +2.8 (t 0.9); rectangle long is −2.2 / −2.3; double bottom is −3.7 / −3.0.
+- **The pattern table keeps its §2 verdicts.** No pattern is marked as having an edge.
+
+**Fix that follows from this (applies to the site's default "model" drift, which has no history before 2025 and so
+was not tested).** The site and the precomputed simulations set the bootstrap's mean daily *log* return to
+log(1 + E[r₂₁])/21, a simple-return mean. That overstates the drift by ½σ² a day (about 8%/yr at 40% volatility), and
+the table above shows that extra drift inflates target odds. The drift is now log(1 + E)/21 − ½σ²
+(`technical/sim.py log_drift`, `chart.js driftOf`), so the paths reproduce the forecast's 1-month expected return.
+Tests: `test_log_drift_makes_paths_carry_the_forecast_expected_return`, and the JS ≡ Python drift check in
+`tests/test_web_chart.py`.
