@@ -29,7 +29,8 @@ def _rf_daily(market: str) -> pl.DataFrame:
         r = pl.read_parquet(REPO / "data/silver/macro_cache/macro_cache/DFF.parquet").rename({"value": "rate"}) \
               .with_columns(pl.col("rate") / 100)
     else:
-        r = pl.read_parquet(REPO / "data/bronze/nse/rf.parquet")
+        # the 3-month T-bill series is a monthly average dated the 1st of its month: usable from the next month on
+        r = pl.read_parquet(REPO / "data/bronze/nse/rf.parquet").with_columns(pl.col("date").dt.offset_by("1mo"))
     return r.sort("date").select("date", "rate")
 
 
@@ -47,6 +48,15 @@ def load_us() -> pl.DataFrame:
     ap = pl.read_parquet(REPO / "data/gold/alpha_panel.parquet", columns=["date", "ticker", "close", "adj_close", "volume", "sector"])
     deep = pl.scan_parquet(REPO / "data/bronze/massive/ohlcv_deep.parquet").select("date", "ticker", "open", "high", "low", pl.col("close").alias("c_raw")) \
              .collect()
+    # the deep history is refreshed weekly; the daily bars fill the sessions after it (same raw → adjusted scaling)
+    raw = REPO / "data/bronze/massive/bars_raw.parquet"
+    if raw.exists():
+        end = deep["date"].max()
+        names = ap["ticker"].unique().implode()
+        recent = (pl.scan_parquet(raw).filter((pl.col("date") > end) & pl.col("ticker").is_in(names))
+                    .select("date", "ticker", "open", "high", "low", pl.col("close").alias("c_raw")).collect()
+                    .unique(["date", "ticker"], keep="last"))
+        deep = pl.concat([deep, recent.cast(deep.schema)])
     df = ap.join(deep, on=["date", "ticker"], how="left")
     k = pl.col("adj_close") / pl.col("c_raw")
     df = df.with_columns(open=pl.col("open") * k, high=pl.col("high") * k, low=pl.col("low") * k).drop("c_raw")
@@ -59,10 +69,16 @@ def load_in() -> pl.DataFrame:
     pw = pl.read_parquet(REPO / "data/gold/india/panel.parquet", columns=["date", "ticker", "liq_rank", "sector"])
     names = pw["ticker"].unique()
     px = pl.read_parquet(REPO / "data/bronze/nse/prices.parquet",
-                         columns=["date", "ticker", "open_a", "high_a", "low_a", "close", "adj_close", "volume", "turnover", "deliv_pct", "series"]) \
+                         columns=["date", "ticker", "open_a", "high_a", "low_a", "close", "adj_close", "volume", "turnover", "deliv_pct", "series", "isin"]) \
            .filter(pl.col("ticker").is_in(names.implode())) \
            .rename({"open_a": "open", "high_a": "high", "low_a": "low"})
     df = px.join(pw, on=["date", "ticker"], how="left")
+    last = df.sort("date").group_by("ticker").agg(pl.col("date").last().alias("ld"), pl.col("isin").last().alias("isin"))
+    first = (pl.read_parquet(REPO / "data/bronze/nse/prices.parquet", columns=["date", "ticker", "isin"]).sort("date")
+               .group_by("ticker").agg(pl.col("date").first().alias("fd"), pl.col("isin").first().alias("isin")))
+    renamed = (last.join(first, on="isin", suffix="_new").filter((pl.col("ticker_new") != pl.col("ticker")) & (pl.col("fd") > pl.col("ld"))
+                                                                  & (pl.col("fd") <= pl.col("ld") + timedelta(days=15)))["ticker"].unique())
+    df = df.with_columns(continues=pl.col("ticker").is_in(renamed.implode()))
     return _common(df.rename({"turnover": "dollar_vol"}), "in", liq_col=None)
 
 
@@ -73,7 +89,11 @@ def _common(df: pl.DataFrame, market: str, liq_col: str | None) -> pl.DataFrame:
         df = df.with_columns(_m=pl.col(liq_col).rolling_median(63, min_samples=40).over(T)) \
                .with_columns(liq_rank=pl.col("_m").rank(descending=True, method="ordinal").over("date").cast(pl.Int32)).drop("_m")
     df = _attach_rf(df, market).sort([T, "date"])
-    lag = pl.col("adj_close").shift(1).over(T)
+    cal = df.select(pl.col("date").unique().sort()).with_row_index("_cal")
+    df = df.join(cal.with_columns(pl.col("_cal").cast(pl.Int32)), on="date", how="left").sort([T, "date"])
+    if "continues" not in df.columns:
+        df = df.with_columns(continues=pl.lit(False))
+    lag = pl.when(pl.col("_cal") - pl.col("_cal").shift(1).over(T) <= 10).then(pl.col("adj_close").shift(1).over(T))
     df = df.with_columns(
         lr=(pl.col("adj_close") / lag).log(),
         gap=(pl.col("open") / lag).log(),
@@ -90,31 +110,36 @@ def _common(df: pl.DataFrame, market: str, liq_col: str | None) -> pl.DataFrame:
 
 def targets(df: pl.DataFrame, horizons=HORIZONS, segments=SEGMENTS) -> pl.DataFrame:
     """Forward excess log returns, realised variances and segment returns, by cumulative sums over each name's
-    sessions. Names that stop trading well before the data end are scored at their last price."""
+    sessions. A window must span exactly h sessions of the market calendar (``_cal``): a name with a gap inside
+    the window gets no target, so "outcome known by session t+h" holds for every row the purge lets through.
+    Names that stop trading for good (not renamed: ``continues``) are scored at their last price, the dead leg
+    paying −rf for the remaining sessions."""
     T = "ticker"
     end = df["date"].max()
     df = df.sort([T, "date"]).with_columns(
         _cl=(pl.col("lr").fill_null(0) - pl.col("rf_lr")).cum_sum().over(T),       # cumulative excess log return
         _cv=(pl.col("lr").fill_null(0) ** 2).cum_sum().over(T),
-        _n=pl.len().over(T), _i=pl.int_range(pl.len()).over(T),
-        _gone=(pl.col("date").last().over(T) < end - timedelta(days=30)),
+        _gone=(pl.col("date").last().over(T) < end - timedelta(days=30)) & ~pl.col("continues").fill_null(False),
+        _calast=pl.col("_cal").last().over(T),
     )
     df = df.with_columns(_last_cl=pl.col("_cl").last().over(T), _last_cv=pl.col("_cv").last().over(T))
     rf_a = pl.col("rate").fill_null(0)
 
     def fwd(col: str, last: str, h: int) -> pl.Expr:
         ahead = pl.col(col).shift(-h).over(T)
-        # past the end of a delisted name: hold its last price (excess return keeps paying −rf on the dead leg)
-        dead = pl.col(last) - (1 + rf_a).log() * (h - (pl.col("_n") - 1 - pl.col("_i"))) / 252 if col == "_cl" else pl.col(last)
+        exact = pl.col("_cal").shift(-h).over(T) == pl.col("_cal") + h
+        left = h - (pl.col("_calast") - pl.col("_cal"))                 # sessions after the last trade
+        dead = pl.col(last) - (1 + rf_a).log() * left / 252 if col == "_cl" else pl.col(last)
         if col == "_cl" and DELIST == "minus95":
             dead = pl.col(last) + np.log(0.05)
-        return pl.when(ahead.is_not_null()).then(ahead).when(pl.col("_gone")).then(dead) - pl.col(col)
+        dead_ok = ahead.is_null() & pl.col("_gone") & (pl.col("_calast") <= pl.col("_cal") + h)
+        return pl.when(ahead.is_not_null() & exact).then(ahead).when(dead_ok).then(dead) - pl.col(col)
 
     out = df.with_columns(*[fwd("_cl", "_last_cl", h).alias(f"y_{h}") for h in horizons],
                           *[fwd("_cv", "_last_cv", h).alias(f"rv_{h}") for h in horizons])
     out = out.with_columns(*[(pl.col(f"y_{b}") - (pl.col(f"y_{a}") if a else 0)).alias(f"s_{a}_{b}") for a, b in segments
                              if f"y_{b}" in out.columns and (a == 0 or f"y_{a}" in out.columns)])
-    return out.drop([c for c in out.columns if c.startswith("_")])
+    return out.drop([c for c in out.columns if c.startswith("_")] + ["continues"])
 
 
 def panel(market: str, cache: bool = True) -> pl.DataFrame:

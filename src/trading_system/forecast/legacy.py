@@ -14,24 +14,30 @@ import polars as pl
 
 REPO = Path(__file__).resolve().parents[3]
 LEDGER = {"in": ("data/ledger/india_forecasts.parquet", "backtest_base"), "us": ("data/ledger/alpha_forecasts.parquet", "backtest")}
+LIVE_MODE = {"in": "live_base", "us": "live"}
 
 
 def scores(market: str, h: int) -> pl.DataFrame:
+    """The walk-forward (backtest-mode) scores, extended with live-mode rows for any later dates."""
     p, mode = LEDGER[market]
-    return (pl.scan_parquet(REPO / p).filter((pl.col("mode") == mode) & (pl.col("horizon") == h))
-              .select("date", "ticker", "score", "realized_ret").collect())
+    lf = pl.scan_parquet(REPO / p).filter(pl.col("horizon") == h)
+    bt = lf.filter(pl.col("mode") == mode).select("date", "ticker", "score", "realized_ret").collect()
+    end = bt["date"].max()
+    lv = (lf.filter((pl.col("mode") == LIVE_MODE[market]) & (pl.col("date") > end))
+            .select("date", "ticker", "score", pl.col("realized_ret").cast(bt.schema["realized_ret"])).collect()) if end else bt.clear()
+    return pl.concat([bt, lv.unique(["date", "ticker"], keep="last")]) if lv.height else bt
 
 
 def forecasts(market: str, h: int, dates: list) -> pl.DataFrame:
     """``date, ticker, score, f_simple, q10_simple, q90_simple`` — causal: the map used on date t was fitted on
     pairs whose h-day outcome was known by the refit date."""
     from sklearn.isotonic import IsotonicRegression
-    led = scores(market, h).drop_nulls()
+    led = scores(market, h).drop_nulls("score")      # outcomes may be pending: those rows are forecast, not trained on
     di = {d: i for i, d in enumerate(dates)}
     led = led.filter(pl.col("date").is_in(list(di))).with_columns(pl.col("date").replace_strict(di, return_dtype=pl.Int32).alias("di"))
     out = []
     for s in range(756 + h, len(dates), 63):
-        tr = led.filter((pl.col("di") >= s - h - 756) & (pl.col("di") <= s - h))
+        tr = led.filter((pl.col("di") >= s - h - 756) & (pl.col("di") <= s - h)).drop_nulls("realized_ret")
         te = led.filter((pl.col("di") >= s) & (pl.col("di") < s + 63))
         if tr.height < 5000 or te.height == 0:
             continue
@@ -53,5 +59,7 @@ def forecasts(market: str, h: int, dates: list) -> pl.DataFrame:
 
 def to_log_excess(df: pl.DataFrame, rf_h: str = "rf_h") -> pl.DataFrame:
     """Simple total-return forecasts → excess log returns (``rf_h``: log risk-free accrual over the horizon)."""
-    c = lambda x: (pl.col(x).clip(-0.99, None) + 1).log() - pl.col(rf_h)
+    def c(x: str) -> pl.Expr:
+        return (pl.col(x).clip(-0.99, None) + 1).log() - pl.col(rf_h)
+
     return df.with_columns(f=c("f_simple"), q10=c("q10_simple"), q90=c("q90_simple"))

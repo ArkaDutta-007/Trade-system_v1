@@ -31,10 +31,20 @@ def lags(h: int) -> int:
     return max(h - 1, math.ceil(1.5 * h))
 
 
-def window(df: pl.DataFrame, final: bool = False, start: date = DEV_START) -> pl.DataFrame:
-    """Development window, or development + holdout when ``final`` (run once, after the design is frozen)."""
+def window(df: pl.DataFrame, final: bool = False, start: date = DEV_START, h: int = 0, dates: list | None = None) -> pl.DataFrame:
+    """Development window, or development + holdout when ``final`` (run once, after the design is frozen).
+    With ``h`` and the market's session calendar ``dates``, development forecasts whose h-session outcome would
+    end in the holdout are dropped too — otherwise a 2-year forecast made in 2024 is scored on 2025–26 returns
+    and the holdout leaks into design choices."""
     d = df.filter(pl.col("date") >= start)
-    return d if final else d.filter(pl.col("date") < HOLDOUT)
+    if final:
+        return d
+    d = d.filter(pl.col("date") < HOLDOUT)
+    if h and dates:
+        import bisect
+        last = bisect.bisect_left(dates, HOLDOUT) - 1 - h          # last forecast date whose outcome ends ≤ 2024-12-31
+        d = d.filter(pl.col("date") <= dates[max(last, 0)])
+    return d
 
 
 def nw(x: np.ndarray, L: int) -> tuple[float, float]:
@@ -62,7 +72,9 @@ def non_overlapping(x: np.ndarray, h: int) -> dict:
         s = x[k::h]
         s = s[np.isfinite(s)]
         if len(s) >= 3 and s.std(ddof=1) > 0:
-            ms.append(s.mean()); ts.append(s.mean() / (s.std(ddof=1) / math.sqrt(len(s)))); ns.append(len(s))
+            ms.append(s.mean())
+            ts.append(s.mean() / (s.std(ddof=1) / math.sqrt(len(s))))
+            ns.append(len(s))
     if not ms:
         return {"mean": float("nan"), "t": float("nan"), "n": 0}
     return {"mean": float(np.mean(ms)), "t": float(np.mean(ts)), "n": int(np.mean(ns))}
@@ -131,9 +143,9 @@ def distribution(df: pl.DataFrame, qcols: dict[float, str], h: int, r: str = "r"
     out["crps"] = float(2 * np.mean([v.mean() for v in pb.values()]))
     for b, (lo, hi) in BANDS.items():
         if lo in qcols and hi in qcols:
-            l, u = d[qcols[lo]].to_numpy(), d[qcols[hi]].to_numpy()
-            out[f"cov{b}"] = float(((rr >= l) & (rr <= u)).mean())
-            out[f"width{b}"] = float(np.median(u - l))
+            lo_, hi_ = d[qcols[lo]].to_numpy(), d[qcols[hi]].to_numpy()
+            out[f"cov{b}"] = float(((rr >= lo_) & (rr <= hi_)).mean())
+            out[f"width{b}"] = float(np.median(hi_ - lo_))
     for col in by or []:
         if col not in d.columns:
             continue
