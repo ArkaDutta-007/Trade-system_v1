@@ -41,6 +41,8 @@ import polars as pl
 REPO = Path(__file__).resolve().parents[3]
 OUT = REPO / "data/gold/us_tracks"
 REPORT = REPO / "reports/alpha/us_tracks.json"
+FIDELITY = REPO / "reports/alpha/us_tracks_live.json"     # RESEARCH_US_ENGINE §10.1
+TRACK_SLEEVES = {"short": ["strev"], "mid": ["mom"], "long": ["cons"], "mixed": ["qual", "cons", "mom"]}
 SEGMENTS = {"large": (10e9, float("inf")), "mid": (2e9, 10e9)}
 SEG_LABEL = {"large": "Large cap (≥ $10B)", "mid": "Mid cap ($2–10B)"}
 TRACKS = ["short", "mid", "long", "mixed"]
@@ -119,6 +121,27 @@ def _parse(code: str) -> dict:
             "est": tgt.split("-")[1] if "-" in tgt else None, "L": float(cap[1:]), "trend": trend, "reb": int(reb[1:])}
 
 
+def _exposure(c: dict, vol: float, sig: dict) -> tuple[float, bool, list[str]]:
+    """The track overlay for today (RESEARCH_US_ENGINE §9): exposure = min(cap, target ÷ the sleeve's EWMA volatility)
+    (or the cap when there is no target), halved below SPY's 200-day average under ``sma200h``; ``bear24v`` moves
+    momentum to the market while SPY's 24-month return is negative AND its 126-day volatility is above the long-run
+    median. Returns (exposure, momentum-to-market, plain-language notes)."""
+    crash = c["crash"] == "bear24v" and sig["bear"] and sig["hivol"]
+    if c["target"] is None:
+        e, notes = c["L"], [f"fixed {c['L']:.0%}"]
+    else:
+        e = min(c["L"], c["target"] / vol) if vol > 0 else 1.0
+        notes = [f"volatility target {c['target']:.0%} ÷ the sleeve's EWMA-21 volatility {vol:.1%}, capped at {c['L']:.0%}"]
+    if c["trend"] == "sma200h":
+        notes.append(f"halved while SPY is below its 200-day average (now {sig['spy_vs_sma200']:+.1%} from it"
+                     + (": halved)" if sig["below"] else ": not halved)"))
+        e *= 0.5 if sig["below"] else 1.0
+    if c["crash"] == "bear24v":
+        notes.append("momentum moved to the market when SPY's 24-month return is negative and its volatility is high"
+                     + (" — ACTIVE now" if crash else " (not active now)"))
+    return e, crash, notes
+
+
 def _record(rep: dict, tr: str) -> dict:
     wf, ho = rep.get("walkforward", {}), rep.get("holdout", {})
     o, m = wf.get("spans", {}).get("oos", {}).get(tr, {}), wf.get("spans", {}).get("oos", {}).get("mkt", {})
@@ -136,8 +159,16 @@ def _record(rep: dict, tr: str) -> dict:
         text += (f" Holdout 2025-01 → 2026-09, run once{'' if clean else ' (not clean: momentum results from this period had been seen)'}: "
                  f"{h['cagr']:+.1%}/yr vs the market's {hm.get('cagr', float('nan')):+.1%}, worst drawdown {h['maxdd']:.0%} vs "
                  f"{hm.get('maxdd', float('nan')):.0%}.")
-    text += " The large/mid split and this stock-level version are not separately tested."
-    return {"text": text, "walkforward_1985_2024": o, "market_1985_2024": m, "holdout": h, "holdout_clean": clean,
+    fid = json.loads(FIDELITY.read_text()).get("sleeves", {}) if FIDELITY.exists() else {}
+    cs = {s_: fid[s_]["corr_monthly_active"] for s_ in TRACK_SLEEVES[tr] if s_ in fid}
+    if cs:
+        worst = min(cs, key=cs.get)
+        text += (f" This stock-level list vs the tested portfolio (§10.1, rebuilt on 1,000 surviving large names): monthly "
+                 f"active-return correlation {', '.join(f'{k} {v:.2f}' for k, v in cs.items())} — "
+                 + ("a faithful proxy." if cs[worst] >= 0.6 else
+                    f"a LOOSE proxy ({worst} {cs[worst]:.2f} < 0.6): the record above is the portfolio's, not this list's."))
+    text += " The large/mid split is not separately tested."
+    return {"text": text, "fidelity_active_corr": cs, "walkforward_1985_2024": o, "market_1985_2024": m, "holdout": h, "holdout_clean": clean,
             "excess": t.get("excess_oos"), "t_annual": t.get("t_annual"), "pass": t.get("pass", False)}
 
 
@@ -177,12 +208,15 @@ def build(log=print) -> Path:
             x0, x1 = P[-1 - a - o, col], P[-1 - b - o, col]
             return np.where((x0 > 0) & np.isfinite(x1), x1 / x0 - 1, np.nan)
 
-    def sleeve(mask: np.ndarray, name: str, o: int = 0) -> dict[str, float]:
-        """Value-weighted sleeve formed at session −o (o = 0: today) within the segment ``mask``."""
+    def sleeve(mask: np.ndarray, name: str, o: int = 0, crash: bool = False) -> dict[str, float]:
+        """Value-weighted sleeve formed at session −o (o = 0: today) within the segment ``mask``; ``crash``: the
+        momentum part is held as the market (SPY) instead."""
+        if name == "mom" and crash:
+            return {"SPY": 1.0}
         if name in BLENDS:
             out: dict[str, float] = {}
             for s_, w_ in BLENDS[name].items():
-                for t, x in sleeve(mask, s_, o).items():
+                for t, x in sleeve(mask, s_, o, crash).items():
                     out[t] = out.get(t, 0) + w_ * x
             return out
         v = sort_val(name, o)
@@ -207,8 +241,10 @@ def build(log=print) -> Path:
     def series(mask: np.ndarray, name: str, crash: bool, n: int = 147) -> np.ndarray:
         """The sleeve's daily returns over the last ``n`` sessions, formed as the research did: price-sorted sleeves
         re-formed every 21 sessions with what was known then (so the formation month is not counted twice)."""
+        if name == "mom" and crash:
+            return spy_r[-n:]
         if name in BLENDS:
-            return sum(w_ * (spy_r[-n:] if crash and s_ == "mom" else series(mask, s_, False, n)) for s_, w_ in BLENDS[name].items())
+            return sum(w_ * series(mask, s_, crash, n) for s_, w_ in BLENDS[name].items())
         if name in fixed:
             return held(sleeve(mask, name), slice(-n, None))
         parts = []
@@ -234,20 +270,10 @@ def build(log=print) -> Path:
                                 "all": d.filter((pl.col("market_cap") >= lo) & (pl.col("market_cap") < hi)).height}
         for tr in TRACKS:
             c = _parse(codes[tr])
-            w = sleeve(mask, c["sleeve"])
             crash = c["crash"] == "bear24v" and sig["bear"] and sig["hivol"]
+            w = sleeve(mask, c["sleeve"], crash=crash)
             vol = _ewm_vol(series(mask, c["sleeve"], crash)) if w else float("nan")
-            E = c["L"] if c["target"] is None else min(c["L"], c["target"] / vol) if vol > 0 else 1.0
-            notes = [f"volatility target {c['target']:.0%} ÷ the sleeve's EWMA-21 volatility {vol:.1%}, capped at {c['L']:.0%}"
-                     if c["target"] else f"fixed {c['L']:.0%}"]
-            if c["trend"] == "sma200h":
-                notes.append(f"halved while SPY is below its 200-day average (now {sig['spy_vs_sma200']:+.1%} from it"
-                             + (": halved)" if sig["below"] else ": not halved)"))
-                if sig["below"]:
-                    E *= 0.5
-            if c["crash"] == "bear24v":
-                notes.append("momentum moved to the market when SPY's 24-month return is negative and its volatility is high"
-                             + (" — ACTIVE now" if crash else " (not active now)"))
+            E, crash, notes = _exposure(c, vol, sig)
             key = f"{seg}-{tr}"
             out["tracks"][key] = {
                 "segment": seg, "term": tr, "label": f"{SEG_LABEL[seg].split(' (')[0]} · {LABEL[tr]}", "code": codes[tr],

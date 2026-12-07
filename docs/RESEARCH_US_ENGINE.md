@@ -433,3 +433,50 @@ on today's stocks, separately for **large caps (≥ $10B)** and **mid caps ($2�
 Each track card carries its §9.1 record, which failed the pass marks. The large/mid split and the stock-level build
 were not tested separately. The sleeves are concentrated, as value-weighted sleeves are: on 2026-12-04, MSFT and NVDA
 make up 39% of the large-cap short-term sleeve and AAPL 37% of the large-cap long-term one.
+
+### 10.1 Does the stock-level build track French's portfolios? Pre-registration (2026-12-07, before the run)
+
+The site's track evidence comes from Ken French's Big portfolios; the holdings come from §10's stock-level rules.
+`ops/research/us_tracks_live_2026_12.py` rebuilds those rules historically. Each sleeve's daily returns are then
+compared with French's over the same dates.
+
+**Rules, rebuilt historically.**
+- **Universe:** `ohlcv_deep`, the 1,000 large names of today, 1995 →. Market caps ≈ today's × the adjusted-price
+  ratio; fundamentals are EDGAR annual reports, used from their filing date.
+- **Established at each formation date:** listed ≥ 5 years, price ≥ $5, and, from 2010-06 when EDGAR filings
+  begin, operating income > 0 and equity > 0.
+- **Re-formation:** `strev` and `mom` monthly from 1996. `cons` and `qual` each June from 2010.
+- **Weighting:** value-weighted, buy-and-hold between formations.
+
+**Measures, per sleeve:**
+- correlation of daily returns;
+- correlation of monthly *active* returns (sleeve − market), the real test, since every large-cap portfolio moves
+  ≈ 0.95 with the market;
+- tracking error;
+- annual returns. These are biased up for ours, because the universe is survivors.
+
+Each track's 2024 overlay (volatility target on EWMA-21, cap, `sma200h`, `bear24v`) is also applied identically to
+both versions and to the market. Costs are left out on both sides, since the comparison is relative.
+
+**Criterion.** A sleeve is a faithful proxy if its monthly active-return correlation with French's is ≥ 0.6. Below
+that, the site will say the stock-level version is a loose proxy of the tested portfolio.
+
+**Results (2026-12-07; `reports/alpha/us_tracks_live.json`).**
+
+| sleeve | period | daily corr | monthly active corr | tracking error | ours (survivors) | French | market | verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `qual` | 2010-07 → 2026-09 | .983 | **.79** | 3.3% | 18.1% | 16.7% | 15.1% | faithful |
+| `cons` | 2010-07 → 2026-09 | .956 | **.74** | 5.1% | 15.8% | 16.1% | 15.1% | faithful |
+| `mom` | 1996-02 → 2026-09 | .895 | **.70** | 10.2% | 12.8% | 12.5% | 10.6% | faithful |
+| `strev` | 1996-02 → 2026-09 | .866 | **.37** | 13.2% | 11.7% | 14.2% | 10.6% | **loose proxy** |
+
+- The **short-term (reversal) list is a loose proxy.** Last month's biggest losers are where failing companies
+  cluster, and a survivors-only universe of 1,000 names cannot reproduce French's breadth there. The site's
+  short-term cards now say that the record shown is the portfolio's, not the list's.
+- **The other three are faithful,** with active-return correlations of .70–.79. Their record transfers to the
+  stock-level lists about as well as one can check with survivor data.
+- **The overlays leave the two versions close.** With each 2024 overlay applied identically, without costs, daily
+  correlation between ours and French's is .84 (short), .91 (mid), .95 (long) and .99 (mixed), and the drawdowns
+  nearly match: −42/−40%, −32/−32%, −23/−21% and −19/−19%, against the market's −55% (1997 →) and −34% (2011 →).
+  These runs apply 2024's choices to the whole history. They are a fidelity check, not new evidence of
+  outperformance.
