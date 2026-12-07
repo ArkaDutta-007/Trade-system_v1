@@ -368,3 +368,198 @@ window: +10.6%/yr, Sharpe 0.71, worst drawdown −38.3%; 2019 → today +13.2%/y
 **Weekly.** `ops/weekly_retrain.sh` re-runs the script on the refreshed walk-forward scores. The rule may change a
 track's pick only if the extended 2011–18 scores change the ranking; any change shows in the weekly diff and the API's
 `chosen_by` field.
+
+## 8. A large simulation for robust, high-return track choices — pre-registered (2026-12-06, before any run)
+
+*Arka, 2026-12-06: "Run a lot of simulation on Indian data too to make robust and effective choice with high
+returns. Balance between risk/exploration and stability."*
+
+The §7 rule chose each track by first-half Sharpe ratio. In the second half that favoured steadiness over return:
+the chosen long sleeve (L5) made +15.1%/yr against momentum-30's +23.9%. This section searches a much wider space
+and chooses with a rule that trades return against drawdown explicitly. It judges the rule by running it in real
+time.
+
+**Data and simulator.**
+- **Window:** the same point-in-time panel (failed and delisted names included), 2011-01-03 → 2026-12-04.
+- **Simulation:** a new GPU simulator (`ops/research/india_grid_2026_12.py`). Decisions are made at a close and earn
+  from the next session. Positions drift between rebalances. Costs are 15 bps per side on turnover. Price
+  returns, like the Nifty 500 benchmark (price index). Uninvested cash earns India's 3-month rate.
+- **Tranches:** each configuration runs as four tranches with staggered start days, averaged. The rebalance cycle
+  is split evenly: every 5 sessions → offsets 0, 1, 2, 3; 21 → 0, 5, 10, 15; 63 → 0, 15, 31, 47; 126 → 0, 31,
+  63, 94.
+- **Validation:** before any result is read, the simulator is checked against `alpha/sim.py` on momentum-30 (L1):
+  2011–26 CAGR within 1%/yr.
+
+**Grid** (21,504 configurations, 86,016 full-period simulations):
+- **signal** (14): `mom30` (risk-adjusted 6- and 12-month return); `mom12_1`; `resmom` (residual 12-1 momentum);
+  `mom6v` (6-month return ÷ 1-year volatility); `high52` (near the 52-week high); `trend` (distance above the
+  200-day average); `lowvol`; `model` (live composite); `model_fn`; `model63` (63-session forecast); `model_st`
+  (mean z of the 5- and 21-session forecasts); `mom30+lowvol`; `mom30+model`; `mom30+high52` (z-score sums);
+- **established filter** (3), the "hard to fail" choice, known at each date:
+  - `F0`: none;
+  - `F1`: at least 504 sessions of trading history, price ≥ ₹50, no lower-circuit lock in the last 21 sessions;
+  - `F2`: F1, and 1-year volatility below that day's 80th percentile in the universe;
+- **universe** (4): the 100, 200, 250 or 500 most traded names (point in time);
+- **holdings** (4): 10, 20, 30 or 50;
+- **rebalance** (4): every 5 sessions (short track), 21 (mixed), 63 or 126 (long);
+- **weights** (2): equal, or ½ equal + ½ inverse volatility;
+- **buffer** (2): none, or a holding is kept while it ranks within 1.5 × holdings;
+- **overlay** (2): none, or half exposure while the Nifty 500 is below its 200-day average (checked daily, one
+  session old, 15 bps per unit of exposure change).
+
+**Balanced selection rule** (per track):
+- **Admissible:** max drawdown no deeper than the Nifty 500's over the same window, and Sharpe ratio at least the
+  Nifty 500's.
+- **Objective:** CAGR. The pick is the admissible configuration with the best plateau, the average objective
+  over itself and every configuration one step away in one parameter (§5 of RESEARCH_US_ENGINE). An inadmissible
+  neighbour counts as min(its excess over the Nifty 500, 0).
+- **Also reported:** a *stable* pick (the same rule with Sharpe as the objective) and an *exploratory* pick (CAGR,
+  with drawdown allowed 10 points deeper than the Nifty 500's).
+
+**Evidence.**
+1. **Walk-forward:** at each year-end from 2015 to 2025, each track chooses by the rule with data from 2011-01-03
+   to that date and holds the next year. The out-of-sample record is 2016 → 2026-12-04, and it is the main
+   evidence.
+2. **The §7 split:** choose on 2011–18, judge on 2019–26.
+3. **PBO** (CSCV, 16 blocks) per track, **SPA** against the Nifty 500 and against momentum-30, and the **deflated
+   Sharpe** with the full trial count.
+4. **1,000,000 five-year paths** of the joint daily returns (chosen pick, Nifty 500, momentum-30), stationary
+   bootstrap with mean block 63 sessions: P(beat the Nifty 500), P(beat momentum-30) and the drawdown distribution.
+
+**No clean holdout exists.** All of 2011–2026 has been looked at in §4–§7, and the signal list draws on those
+results (momentum-30 did well). The walk-forward record measures what this rule would have earned in real time.
+It does not remove that design bias.
+
+**Combined book:** 50% long + 30% mixed + 20% short (core and satellites), reset monthly; equal thirds are also
+reported.
+
+**Adoption:** a walk-forward pick that beats both the Nifty 500 and the current §7 choice of its track over 2016–26
+is *proposed* to Arka as the new track strategy. Nothing in the live books changes without Arka's OK.
+
+### 8.1 Results (2026-12-06)
+
+All numbers are price returns before tax. Stages and raw output: `reports/alpha/india_grid.json`. The simulator
+passed its check against `alpha/sim.py`.
+
+**Admissible configurations.** Under the balanced rule (drawdown and Sharpe at least as good as the Nifty 500's,
+2011–26) the counts were: short 2,492 of 5,376; mixed 3,211 of 5,376; long 6,928 of 10,752. Over 2011-01-03 →
+2026-12-04 the Nifty 500 made 10.4%/yr, with Sharpe 0.31 and maximum drawdown −38.3%.
+
+**Full-period picks** (in sample, optimistic):
+
+| track | mode | pick | CAGR | Sharpe | max DD |
+|---|---|---|---|---|---|
+| short | balanced | model_st/F0/top500/k10/r5/ew/buf/trend | 42.5% | 1.85 | −21.7% |
+| short | stable | model/F2/top500/k50/r5/ew/buf/trend | 24.6% | 1.32 | −24.6% |
+| short | exploratory | model_st/F0/top500/k20/r5/ew/buf | 42.5% | 1.65 | −34.9% |
+| mixed | balanced | mom30+model/F2/top500/k20/r21/ew/buf/trend | 29.4% | 1.33 | −24.5% |
+| mixed | stable | mom30+model/F2/top500/k30/r21/ew/buf/trend | 27.8% | 1.30 | −27.9% |
+| mixed | exploratory | mom30+model/F2/top500/k20/r21/ew/buf | 32.6% | 1.28 | −33.8% |
+| long | balanced = exploratory | mom30+model/F2/top500/k10/r63/ew/buf | 31.3% | 1.16 | −32.5% |
+| long | stable | mom30+model/F2/top500/k30/r63/risk/buf/trend | 24.4% | 1.18 | −26.6% |
+
+**1. Walk-forward** (the main evidence; out of sample 2016-01-01 → 2026-12-04; a 30 bps charge at every switch):
+
+| | CAGR | vol | Sharpe | max DD | vs Nifty 500 | t (annual) | years ahead |
+|---|---|---|---|---|---|---|---|
+| short | 38.3% | 19.0% | 1.52 | −37.7% | +26.0 | 3.8 | 10/11 |
+| mixed | 27.3% | 18.6% | 1.10 | −37.1% | +15.0 | 2.5 | 8/11 |
+| long | 26.8% | 20.5% | 1.00 | −34.1% | +14.5 | 2.2 | 7/11 |
+| combo 50/30/20 | 29.3% | 19.0% | 1.17 | −33.1% | +17.0 | 2.8 | 8/11 |
+| equal thirds | 30.9% | 18.6% | 1.26 | −33.0% | +18.6 | 3.0 | 8/11 |
+| Nifty 500 | 12.3% | 15.9% | 0.47 | −38.3% | | | |
+| momentum-30 (L1) | 19.1% | 21.1% | 0.68 | −37.9% | | | |
+| §7 choices S2 / M1 / L5 | 15.5% / 12.8% / 12.7% | | | | | | |
+
+- Every track beat both benchmarks and its §7 choice. The adoption condition is met for all three.
+- The choices settled early. From the 2019 year-end the short track always chose `model_st/…/top500/k10/r5`, the
+  mixed track `mom30+model/F2/top500/k20/r21`, and the long track `mom30+model/…/top500/k10–20/r63`. Before that
+  the rule chose 20–30 holdings.
+- Calendar years, combo vs Nifty 500: 2016 +3.7 vs +3.8; 2017 +82.6 vs +35.9; 2018 −7.9 vs −3.4; 2019 +5.9 vs
+  +7.7; 2020 +71.5 vs +16.7; 2021 +92.6 vs +30.2; 2022 +8.8 vs +2.4; 2023 +70.6 vs +25.8; 2024 +24.0 vs +15.2; 2025
+  +8.4 vs +6.7; 2026 to date +9.2 vs +0.8.
+
+**2. The §7 split** (choose on 2011–18, judge on 2019-01-01 → 2026-12-04). Over those years the Nifty 500 made 12.9%
+and momentum-30 22.8%. The §7 choices made 14.6% (S2), 13.4% (M1) and 14.6% (L5).
+
+| track | balanced (out) | stable (out) | exploratory (out) | balanced pick's rank in its track |
+|---|---|---|---|---|
+| short | 35.4%, DD −39.3% | 31.4%, DD −22.3% | 38.1%, DD −37.7% | beats 98% |
+| mixed | 33.1%, DD −32.0% | 29.9%, DD −34.7% | 34.7%, DD −33.0% | beats 98% |
+| long | 31.3%, DD −30.6% | 31.2%, DD −30.5% | 39.2%, DD −33.3% | beats 99% |
+
+Out of sample, the 2011–18 choices beat 94–100% of their track's configurations.
+
+**3. Stress tests of the walk-forward records** (the picks are fixed, so these measure fragility, not a new
+choice):
+
+| scenario | short | mixed | long | combo |
+|---|---|---|---|---|
+| base (15 bps per side) | 38.3% | 27.3% | 26.8% | 29.3% |
+| 25 bps per side | 31.7% | 25.9% | 25.9% | 27.2% |
+| 40 bps per side | 22.3% | 23.9% | 24.5% | 24.1% |
+| trade one session late | 32.6% | 27.7% | 26.3% | 28.1% |
+| no buys of upper-circuit names | 33.8% | 27.2% | 26.6% | 28.3% |
+| all: 25 bps + one session late + no locked buys | 23.8% | 26.1% | 25.1% | 25.3% |
+
+The monthly and quarterly tracks barely move. The weekly short track loses 15 of its 38 points under the combined
+stress. Its edge is real but cost-sensitive.
+
+**Established-names variant** (post hoc, added 2026-12-06): the same walk-forward, restricted to the 250 most traded
+names. Short 31.3% (t 4.1, 10/11 years, DD −36.3%); mixed 22.7% (t 1.7); long 24.1% (t 2.0, DD −30.3%); combo
+25.3% (Sharpe 1.00, DD −32.4%). Its picks are `model_st/F0/top250/k10/r5/ew/buf`,
+`mom30+model/F2/top250/k10/r21/ew/buf/trend` and `mom30+model/F2/top250/k10/r63/ew/buf`. Leaving the smaller names
+out costs about 4 points a year; most of the edge remains.
+
+**Universe control** (no selection: equal weight of every eligible name, monthly, 2016–26):
+
+| | top 100 | top 200 | top 250 | top 500 |
+|---|---|---|---|---|
+| F0 | 9.7% | 11.4% | 11.9% | 12.1% |
+| F2 | 12.3% | 13.1% | 13.3% | 14.3% |
+
+Owning the universe gives at most 2 points over the Nifty 500. The picks' 14–26 points of excess come from the
+stock selection.
+
+**4. Statistics** (whole grid, 2011–26, daily):
+- **SPA:** p < 0.0001 in every track, against the Nifty 500 and against momentum-30.
+- **PBO (CSCV, 12,870 splits):** short 0.000, mixed 0.001, long 0.002.
+- **Deflated Sharpe** of the balanced pick's daily excess over the Nifty 500, N = 21,504: short 0.23, mixed 0.02,
+  long 0.17. With this many trials and this spread of Sharpe ratios, the best-of-N benchmark (daily SR 0.096–0.138)
+  sits above each pick's daily SR. The test does not certify the picks by themselves. SPA, which allows for the
+  correlation across the grid, says the best of the grid is real; PBO says the ranking persists out of sample.
+
+**5. One million five-year paths** (stationary bootstrap, mean block 63, joint returns):
+
+| | median CAGR | 5th–95th pct | P(beat Nifty 500) | P(beat momentum-30) | median max DD | P(DD worse than −30%) |
+|---|---|---|---|---|---|---|
+| short (walk-forward record) | 38.9% | 16.9% → 68.5% | 1.000 | 0.997 | −26.6% | 0.43 |
+| mixed | 27.8% | 8.1% → 53.4% | 0.986 | 0.938 | −28.5% | 0.46 |
+| long | 27.5% | 6.4% → 54.0% | 0.965 | 0.917 | −30.4% | 0.59 |
+| combo | 30.0% | 9.5% → 56.2% | 0.992 | 0.977 | −29.0% | 0.47 |
+| Nifty 500 | 12.7% | −0.3% → 26.8% | | 0.124 | −23.6% | 0.39 |
+| momentum-30 | 19.4% | 1.8% → 40.9% | 0.876 | | −32.5% | 0.58 |
+
+The paths resample the past, so they assume the edge persists. They describe the spread of outcomes if it does,
+not the chance that it decays.
+
+**Caveats.**
+- **No clean holdout.** Every year was seen in §4–§7, and the `model` signals came out of that work. The
+  walk-forward and the split measure the rule, not the design.
+- **Drawdowns are equity-like.** The tracks' worst out-of-sample drawdowns (−34% to −38%) match the Nifty 500's.
+  In the paths, about half of all five-year windows see a fall worse than −30%.
+- **Concentration.** The picks hold 10–20 names.
+- **The edge rests on one model.** `model_st` and `mom30+model` use the India model's causal walk-forward scores
+  (refit every 63 sessions, purged, embargoed). If that pipeline changes, these results need rerunning.
+- **Pre-tax, and the short track pays more tax.** The weekly track realises almost all gains as short-term capital
+  gains (20%), against 12.5% long-term. It also pays the most costs.
+- **Price limits.** The upper-circuit rule is a proxy built from daily bars, not order-book data.
+
+**Proposal to Arka (not applied).** Replace the §7 track choices with the balanced full-period picks. These are also
+the walk-forward choices since 2020, give or take a buffer or overlay:
+- **short:** `model_st/F0/top500/k10/r5/ew/buf/trend`, replacing S2;
+- **mixed:** `mom30+model/F2/top500/k20/r21/ew/buf/trend`, replacing M1;
+- **long:** `mom30+model/F2/top500/k10/r63/ew/buf`, replacing L5.
+
+The established-names variant (top 250, same signals) gives up about 4 points a year for more liquidity and steadier
+names. Nothing changes in the paper books until Arka says which, if either.
