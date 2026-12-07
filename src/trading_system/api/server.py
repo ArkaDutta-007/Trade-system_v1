@@ -9,9 +9,11 @@ Interactive docs: ``/docs``. Read-only research service: it never places or chan
   GET  /v1/status/{market}                freshness, honest-test summary, book size, regime
   GET  /v1/picks/{market}?top=&k=&track=  today's book (or a long/short/mixed track's) with full reasoning per pick
   GET  /v1/tracks/{market}                the parallel strategies: rules, holdings, evidence
+  GET  /v1/horizon/{market}?h=&top=       best names for one forecast window (1 session … 2 years), with term structure
   GET  /v1/forecast/{market}/{ticker}     per-ticker forecast with reasoning (any name in the model's universe)
        ?narrative=true                    + a short written explanation by a language model, from that record only
        ?live=true                         + a delayed live quote and the move since the close the forecast used
+  GET  /v1/chart/{market}/{ticker}        candles, support/resistance, pattern setups + trigger simulations, buy/sell, reasons
   GET  /v1/search/{market}?q=             find tickers / company names
   POST /v1/simulate/portfolio             Monte Carlo of a portfolio (or today's picks) over a horizon
   POST /v1/simulate/backtest              replay the book rules on the honest walk-forward scores
@@ -143,15 +145,17 @@ def status(market: str):
 
 @app.get("/v1/picks/{market}", dependencies=[Depends(auth)])
 def picks(market: str, top: int = Query(20, ge=1, le=60), k: int = Query(5, ge=1, le=12),
-          track: Literal["long", "short", "mixed"] | None = Query(None, description="India only: a §7 track's book instead of the model book")):
+          track: str | None = Query(None, pattern=r"^[a-z-]{3,16}$",
+                                    description="a track's book instead of the model book: India long/short/mixed; US "
+                                                "large-|mid- + short/mid/long/mixed")):
     v = view(market)
     if track is not None:
         tr = v.tracks()
         if track not in tr:
             raise HTTPException(404, f"no {track} track for {market}")
         d = tr[track]
-        return {"market": market, "as_of": str(v.as_of), "model": f"{track}-term track: {d['code']} {d['strategy']}" if track != "mixed"
-                else f"mixed track: {d['code']} {d['strategy']}", "regime": v.meta, "track": {k2: d[k2] for k2 in d if k2 != "holdings"},
+        return {"market": market, "as_of": str(v.as_of), "model": f"{d['label']} track: {d['code']}" if d.get("label") else
+                f"{track}-term track: {d['code']} {d['strategy']}" if track != "mixed" else f"mixed track: {d['code']} {d['strategy']}", "regime": v.meta, "track": {k2: d[k2] for k2 in d if k2 != "holdings"},
                 "evidence": {"text": (d["evidence"] or {}).get("text", "")}, "picks": v.picks(top, k, track)}
     return {"market": market, "as_of": str(v.as_of), "model": v.model_name, "regime": v.meta, "evidence": v.evidence,
             "picks": v.picks(top, k)}
@@ -162,6 +166,18 @@ def tracks(market: str):
     """The parallel strategies (India: long-term, short-term, mixed): rule, today's holdings and honest evidence."""
     v = view(market)
     return {"market": market, "as_of": str(v.as_of), "tracks": v.tracks()}
+
+
+@app.get("/v1/horizon/{market}", dependencies=[Depends(auth)])
+def horizon(market: str, h: Literal[1, 5, 21, 63, 126, 252, 504] = Query(21, description="sessions: 1, 5, 21, 63, 126, 252, 504"),
+            top: int = Query(20, ge=1, le=60), k: int = Query(5, ge=1, le=12)):
+    """Best names for one forecast window, by expected return relative to the market ÷ forecast volatility, each with
+    its full term structure — or, for a window with no tested stock-specific view, an explicit empty list."""
+    v = view(market)
+    try:
+        return {"market": market, "as_of": str(v.as_of)} | v.horizon_picks(int(h), top, k)
+    except LookupError as e:
+        raise HTTPException(503, str(e))
 
 
 @app.get("/v1/forecast/{market}/{ticker}", dependencies=[Depends(auth)])
@@ -176,6 +192,42 @@ def forecast(market: str, ticker: str, k: int = Query(6, ge=1, le=15), narrative
     if narrative:
         r["narrative"] = narrate(r)
     return r
+
+
+# ── charts: candles, support/resistance, pattern setups + trigger simulations, buy/sell, reasons ──────────────
+_tviews: dict[str, tuple[float, dict]] = {}
+
+
+def tech_view(market: str) -> dict:
+    p = reg().cfg.path("data_gold") / "technical" / f"view_{market}.json"
+    if not p.exists():
+        raise HTTPException(503, "no chart data yet — run `ts technical build`")
+    mt = p.stat().st_mtime
+    if market not in _tviews or _tviews[market][0] != mt:
+        _tviews[market] = (mt, json.loads(p.read_text()))
+    return _tviews[market][1]
+
+
+@app.get("/v1/chart/{market}/{ticker}", dependencies=[Depends(auth)])
+def chart(market: Literal["us", "in"], ticker: str, reasons: Literal["auto", "model"] = "auto"):
+    """Two years of daily OHLCV (indices into ``cal``), support/resistance, chart-pattern setups with their trigger
+    simulation and historical record, the buy/sell weighting, the 1D–2Y forecast cone, and written reasons
+    (``reasons=model``: written by the language model on request, from these facts only)."""
+    from ..technical import reasons as RS
+    from ..technical import view as TV
+    v = tech_view(market)
+    t = ticker.upper()
+    if market == "in" and not t.endswith(".NS"):
+        t += ".NS"
+    x = v["names"].get(t)
+    if x is None:
+        raise HTTPException(404, f"{t} has no chart today ({len(v['names'])} names)")
+    out = {**x, "cal": v["cal"], "as_of": v["as_of"], "evidence": v["evidence"]}
+    if reasons == "model" and not x.get("rs"):
+        with _heavy:
+            r = RS.llm_bullets(market, t, v["as_of"], TV.facts(market, x, v["as_of"]))
+        out["rs"] = r or {"error": "model-written reasons unavailable; the template bullets stand"}
+    return out
 
 
 @app.get("/v1/search/{market}", dependencies=[Depends(auth)])

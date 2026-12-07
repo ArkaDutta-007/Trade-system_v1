@@ -50,6 +50,8 @@ class View:
     extras: dict = field(default_factory=dict)
     effects: np.ndarray | None = None
     row: dict = field(default_factory=dict)
+    term: pl.DataFrame | None = None     # forecast/live.py: one row per (ticker, horizon), 1 session → 2 years
+    term_meta: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.row = {t: i for i, t in enumerate(self.xs["ticker"].to_list())}
@@ -98,9 +100,57 @@ class View:
                "context": self.extras.get("context", lambda t: {})(t), "evidence": self.evidence}
         if "tracks" in self.extras:
             out["tracks_holding"] = tracks
+        ts = self.term_structure(t)
+        if ts:
+            out["term_structure"] = ts
         out["summary"] = X.summary(out, self.currency)
         out["caveats"] = self.evidence.get("caveats", [])
         return out
+
+    def term_structure(self, t: str) -> dict | None:
+        """Expected return and calibrated ranges for 1 day … 2 years (total simple returns), with each horizon's
+        development-window record. Horizons without a stock-specific view give every name the same expected
+        simple return; their ranges are still stock-specific."""
+        if self.term is None:
+            return None
+        rows = self.term.filter(pl.col("ticker") == t).sort("h")
+        if rows.height == 0:
+            return None
+        hz = self.term_meta.get("horizons", {})
+        n = self.term.group_by("h").agg(pl.len()).to_dict(as_series=False)
+        size = dict(zip(n["h"], n["len"]))
+        out = []
+        for r in rows.iter_rows(named=True):
+            ev = hz.get(str(r["h"]), {})
+            view = bool(ev.get("stock_specific_view"))
+            out.append({"horizon": r["label"], "sessions": int(r["h"]), "expected": _f(r["exp_simple"]), "median": _f(r["q50_simple"]),
+                        "range50": [_f(r["q25_simple"]), _f(r["q75_simple"])], "range80": [_f(r["q10_simple"]), _f(r["q90_simple"])],
+                        "range90": [_f(r["q05_simple"]), _f(r["q95_simple"])], "volatility": _f(r["sig"]),
+                        "stock_specific_view": view, "relative_to_market": _f(r["alpha"]) if view else None,
+                        "rank": int(r["ir_rank"]) if view else None, "of": size.get(r["h"]),
+                        "evidence": {k: ev.get(k) for k in ("dev_r2_xs", "dev_rank_ic", "dev_cov80", "variant")}})
+        return {"as_of": self.term_meta.get("as_of"), "units": "total simple return over the horizon, risk-free included",
+                "horizons": out,
+                "note": "ranges are calibrated on 2014–2024 (an 80% range held the outcome ~80% of the time in every volatility "
+                        "decile); a horizon without a stock-specific view forecasts the market drift for every name"}
+
+    def horizon_picks(self, h: int, top: int = 20, k: int = 5) -> dict:
+        """Top names for one horizon by expected return relative to the market ÷ forecast volatility."""
+        if self.term is None:
+            raise LookupError("no term-structure forecasts built yet (forecast/live.py)")
+        ev = self.term_meta.get("horizons", {}).get(str(h), {})
+        if not ev.get("stock_specific_view"):
+            return {"horizon": h, "stock_specific_view": False, "picks": [], "evidence": ev,
+                    "note": "no stock-specific view at this horizon: nothing tested beat a market-drift forecast on 2014–2024, "
+                            "so names are not ranked (ranges are still available per ticker)"}
+        rows = self.term.filter((pl.col("h") == h) & pl.col("ticker").is_in(list(self.row))).sort("ir_rank").head(top)
+        picks = []
+        for r in rows.iter_rows(named=True):
+            rec = self.forecast(r["ticker"], k)
+            rec["horizon_pick"] = {"horizon": r["label"], "rank": int(r["ir_rank"]), "relative_to_market": _f(r["alpha"]),
+                                   "expected": _f(r["exp_simple"]), "range80": [_f(r["q10_simple"]), _f(r["q90_simple"])]}
+            picks.append(rec)
+        return {"horizon": h, "stock_specific_view": True, "evidence": ev, "picks": picks}
 
     def _why_not(self, r: dict) -> str:
         if r.get("rank", 10 ** 9) > 3 * max(self.book.height, 1):
@@ -121,8 +171,8 @@ class View:
             rec = self.forecast(t, k)
             rec["track"] = {"track": track, "code": d["code"], "strategy": d["strategy"], "weight": w, "rank_in_track": i,
                             "rule": d["rule"], "holding_period": d["holding_period"]}
-            rec["summary"] = (f"{track.upper()}-TERM track ({d['code']}, {d['strategy']}): #{i} at {w:.1%}. " if track != "mixed"
-                              else f"MIXED track ({d['code']}, {d['strategy']}): #{i} at {w:.1%}. ") + rec["summary"]
+            lab = d.get("label") or (f"{track.upper()}-TERM" if track != "mixed" else "MIXED")
+            rec["summary"] = f"{lab} track ({d['code']}): #{i} at {w:.1%} of the sleeve. " + rec["summary"]
             out.append(rec)
         return out
 
@@ -224,9 +274,11 @@ class Registry:
             from ..alpha.model import models_dir
             from ..alpha.panel import panel_path
             return [panel_path(c), models_dir(c) / "manifest.json", models_dir(c) / "calibration.json",
-                    c.path("data_bronze").parent / "ledger" / "alpha_forecasts.parquet", c.path("data_gold") / "challenger" / "scores.parquet"]
+                    c.path("data_bronze").parent / "ledger" / "alpha_forecasts.parquet", c.path("data_gold") / "challenger" / "scores.parquet",
+                    *_term_paths(market)]
         from ..alpha import india as I
-        return [I.root(c) / "scores.parquet", I.root(c) / "panel.parquet", I.root(c) / "models" / "manifest.json", I.honest_path(c)]
+        return [I.root(c) / "scores.parquet", I.root(c) / "panel.parquet", I.root(c) / "models" / "manifest.json", I.honest_path(c),
+                *_term_paths(market)]
 
     def get(self, market: str) -> View:
         if market not in MARKETS:
@@ -237,6 +289,13 @@ class Registry:
             if hit and hit[0] == key:
                 return hit[1]
             v = self._build_us() if market == "us" else self._build_in()
+            try:
+                from ..forecast import live as FL
+                got = FL.load(market)
+                if got is not None:
+                    v.term, v.term_meta = got
+            except Exception:  # noqa: BLE001  (the term structure is optional; the rest of the view stands)
+                pass
             self._views[market] = (key, v)
             return v
 
@@ -269,6 +328,8 @@ class Registry:
         xs = xs.rename({"price": "price"}) if "price" in xs.columns else xs
         weights = {int(h): float(w) for h, w in meta["weights"].items()}
         ext = _us_extras(cfg)
+        from ..alpha import us_tracks as UT
+        ext["tracks"] = UT.load().get("tracks", {})   # large/mid × short/mid/long/mixed research tracks (RESEARCH_US_ENGINE §9)
         return View("us", last, xs, feats, Xm[idx], raw[idx], models, weights, sd, book,
                     {"regime_on": meta.get("regime_on", True), "mkt_trend_200": meta.get("mkt_trend_200"), "source": meta.get("source")},
                     _honest_us(cfg), "production model (survivor-trained)", "$", ext)
@@ -319,6 +380,11 @@ class Registry:
 
         return View("in", pw_last, xs, feats, Xm[idx], raw[idx], models, {int(h): float(w) for h, w in weights.items()}, sd, book,
                     meta, _honest_in(cfg), f"India point-in-time model ({lm})", "₹", {"opinions": opinions, "context": context, "tracks": tracks})
+
+
+def _term_paths(market: str) -> list[Path]:
+    from ..forecast.live import OUT
+    return [OUT / f"term_{market}.parquet", OUT / f"term_{market}.json"]
 
 
 def _tracks_in(cfg, sl: pl.DataFrame, xs: pl.DataFrame, meta: dict) -> dict:

@@ -4,7 +4,7 @@
 "use strict";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const S = { token: null, api: null, mode: null, market: "us", track: "", snap: null, cache: {} };
+const S = { token: null, api: null, mode: null, market: "us", track: "", seg: "", term: "long", snap: null, cache: {} };
 const pct = (x, d = 1) => x == null || isNaN(x) ? "–" : (x >= 0 ? "+" : "") + (100 * x).toFixed(d) + "%";
 const pct0 = (x) => x == null || isNaN(x) ? "–" : (100 * x).toFixed(0) + "%";
 const cls = (x) => x == null ? "" : x >= 0 ? "pos" : "neg";
@@ -56,13 +56,47 @@ async function unlock(token, apiBase) {
 
 // ── data accessors (live or snapshot) ───────────────────────────────────────
 async function getPicks() {
-  const tr = S.market === "in" ? S.track : "";
+  const tr = S.track;
   if (S.mode === "live") return S.cache["p" + S.market + tr] ||= await api(`/v1/picks/${S.market}?top=${tr ? 30 : 20}&k=6${tr ? "&track=" + tr : ""}`);
   const m = S.snap.markets[S.market];
   if (tr) { const t = (m.tracks || {})[tr]; if (!t) throw new Error("this snapshot has no track books yet");
-    return { ...m, model: `${tr}-term track: ${t.track.code} ${t.track.strategy}`.replace("mixed-term", "mixed"), track: t.track,
+    return { ...m, model: t.track.label ? `${t.track.label} track: ${t.track.code}` : `${tr}-term track: ${t.track.code} ${t.track.strategy}`.replace("mixed-term", "mixed"), track: t.track,
              evidence: { text: (t.track.evidence || {}).text || "" }, picks: t.picks }; }
   return { ...m, picks: m.picks };
+}
+async function getHorizon(h) {
+  if (S.mode === "live") return S.cache["h" + S.market + h] ||= await api(`/v1/horizon/${S.market}?h=${h}&top=20&k=4`);
+  const z = ((S.snap.markets[S.market].horizons) || {})[h];
+  if (!z) throw new Error("this snapshot has no forecast windows yet");
+  return { as_of: S.snap.markets[S.market].as_of, stock_specific_view: z.view, evidence: z.evidence, note: z.note,
+    picks: z.picks.map((p) => ({ ticker: p.t, name: p.n, horizon_pick: { rank: p.rank, relative_to_market: p.rel, expected: p.exp, range80: [p.q10, p.q90] } })) };
+}
+const HZL = { 1: "1 day", 5: "1 week", 21: "1 month", 63: "3 months", 126: "6 months", 252: "1 year", 504: "2 years" };
+async function renderHorizon(el) {
+  const h = S.hz; const r = await getHorizon(h); const ev = r.evidence || {};
+  $("#statusLine").textContent = `Best names for the next ${HZL[h]} · data through ${r.as_of}`;
+  $("#trackInfo").innerHTML = `<div class="card trackcard"><b>${HZL[h]} window</b>
+    ${r.stock_specific_view ? `<p>Ranked by expected return relative to the market ÷ forecast volatility. On 2014–2024 this window's forecasts explained
+    ${pct(ev.dev_r2_xs, 2)} of the cross-sectional variance of returns (rank correlation ${ev.dev_rank_ic != null ? ev.dev_rank_ic.toFixed(3) : "–"});
+    their 80% ranges held the outcome ${pct0(ev.dev_cov80)} of the time.</p>` : `<p>${esc(r.note || "No stock-specific view at this window.")}</p>`}</div>`;
+  el.innerHTML = r.picks.map((p) => { const z = p.horizon_pick;
+    return `<article class="card pick" data-t="${esc(p.ticker)}">
+      <div class="hd"><span class="tk">${esc(p.ticker.replace(".NS", ""))}</span><span class="nm">${esc(p.name || "")}</span></div>
+      <div class="kpis"><div><small>rank</small><b>#${z.rank}</b></div>
+        <div><small>vs market</small><b class="${cls(z.relative_to_market)}">${pct(z.relative_to_market)}</b></div>
+        <div><small>expected</small><b class="${cls(z.expected)}">${pct(z.expected)}</b></div>
+        <div><small>80% range</small><b>${pct(z.range80[0], 0)} … ${pct(z.range80[1], 0)}</b></div></div></article>`; }).join("");
+  $$(".pick", el).forEach((c) => c.addEventListener("click", () => { show("forecast"); openTicker(c.dataset.t); }));
+}
+function termTable(ts) {
+  if (!ts || !ts.horizons?.length) return "";
+  return `<h3>Forecast by window <small>(total return incl. risk-free · as of ${esc(ts.as_of || "")})</small></h3>
+    <table><tr><th>window</th><th class="n">expected</th><th class="n">median</th><th class="n">50% range</th><th class="n">80% range</th><th class="n">90% range</th><th class="n">view</th></tr>
+    ${ts.horizons.map((x) => `<tr><td>${esc(x.horizon)}</td><td class="n ${cls(x.expected)}">${pct(x.expected)}</td><td class="n">${pct(x.median)}</td>
+      <td class="n">${pct(x.range50[0], 0)} … ${pct(x.range50[1], 0)}</td><td class="n">${pct(x.range80[0], 0)} … ${pct(x.range80[1], 0)}</td>
+      <td class="n">${pct(x.range90[0], 0)} … ${pct(x.range90[1], 0)}</td>
+      <td class="n">${x.stock_specific_view ? `#${x.rank} of ${x.of} · ${pct(x.relative_to_market)} vs mkt` : "<small>market drift</small>"}</td></tr>`).join("")}</table>
+    <p class="hint">${esc(ts.note || "")}</p>`;
 }
 async function getForecast(t, opts = {}) {
   if (S.mode === "live") {
@@ -80,7 +114,9 @@ function fromCompact(c, m) {
     forecast: { rank: c.rank, percentile: c.pct, universe_size: m.universe.length,
       horizons: Object.fromEntries(Object.entries(c.er).map(([h, v]) => [h, { exp_ret: v[0], q10: v[1], q90: v[2] }])) },
     drivers: { pushing_up: c.up.map(d), pushing_down: c.dn.map(d) }, risk: c.risk, book: { in_book: c.w > 0, weight: c.w },
-    summary: c.sum, evidence: m.evidence, compact: true };
+    summary: c.sum, evidence: m.evidence, compact: true,
+    term_structure: c.ts ? { as_of: m.term_as_of, note: m.term_note, horizons: c.ts.map((a) => ({ horizon: a[0], expected: a[1], median: a[2],
+      range50: [a[3], a[4]], range80: [a[5], a[6]], range90: [a[7], a[8]], stock_specific_view: a[9], rank: a[10], of: a[11], relative_to_market: a[12] })) } : null };
 }
 async function search(q) {
   if (S.mode === "live") return api(`/v1/search/${S.market}?q=${encodeURIComponent(q)}`);
@@ -94,22 +130,29 @@ function setMode() {
   const b = $("#mode");
   if (S.mode === "live") { b.textContent = "Live · RIT backend"; b.className = "badge live"; }
   else if (S.mode === "snapshot") { b.textContent = "Snapshot · " + (S.snap.created || "").slice(0, 16).replace("T", " "); b.className = "badge snap"; }
-  $$('[data-p="simulate"] button, [data-p="backtest"] button').forEach((x) => (x.disabled = S.mode !== "live"));
+  $$('[data-p="backtest"] button').forEach((x) => (x.disabled = S.mode !== "live"));
+  $("#btNote").hidden = S.mode === "live";
 }
 
 async function renderPicks() {
   const el = $("#picks"); el.innerHTML = `<div class="spin">Loading ${S.market === "in" ? "India" : "US"} picks…</div>`;
   try {
+    if (S.hz) { $("#trackBar").hidden = true; return await renderHorizon(el); }
     const r = await getPicks();
     const reg = r.regime || {};
     $("#statusLine").textContent = `${r.model} · data through ${r.as_of} · ${reg.regime_on === false ? "risk-OFF: market below its 200-day trend, half gross" : "risk-on"}`;
-    $("#trackBar").hidden = S.market !== "in";
-    const t = r.track; const hz = t ? { S: "5", L: "63", M: "21" }[(t.code || "M")[0]] : "21";
+    $("#trackBar").hidden = false;
+    const t = r.track; const hz = t ? t.hz || { S: "5", L: "63", M: "21" }[(t.code || "M")[0]] || "21" : "21";
     $("#trackInfo").innerHTML = t ? `<div class="card trackcard"><b>${esc(t.code || "cash")} · ${esc(t.strategy)}</b> <small>· holding ${esc(t.holding_period)} · ${esc(t.chosen_by)}</small>
-      <p>${esc(t.rule)}.</p>${t.combined ? `<p class="hint">Run together (equal thirds of ${esc(t.combined.sleeves.join(", "))}, reset monthly): ${pct(t.combined.cagr)}/yr since 2011,
+      <p>${esc(t.rule)}.</p>${t.n_names != null ? `<p class="hint">${t.n_names} names in the sleeve, value-weighted as in the research; the cards show the
+      30 largest weights (weights are shares of the sleeve; exposure today ${pct0(t.exposure)} of capital, the rest in cash${t.exposure > 1 ? " — above 100% means borrowing" : ""}).
+      ${t.momentum_to_market ? "<b>Crash rule active: the momentum part is held in the market instead.</b>" : ""}</p>` : ""}
+      ${t.evidence?.text ? `<p class="caveat">${esc(t.evidence.text)}</p>` : ""}${t.combined ? `<p class="hint">Run together (equal thirds of ${esc(t.combined.sleeves.join(", "))}, reset monthly): ${pct(t.combined.cagr)}/yr since 2011,
       Sharpe ${t.combined.sharpe.toFixed(2)}, worst drawdown ${pct(t.combined.maxdd, 0)}. The three sleeves' daily returns are ${Object.values(t.combined.correlation).map((c) => c.toFixed(2)).join(" / ")} correlated, so running them together diversifies little.</p>` : ""}</div>` : "";
     el.innerHTML = r.picks.map((p) => {
-      const e = p.forecast.horizons[hz] || {}; const w = p.track ? p.track.weight : p.book.weight;
+      const ts = (p.term_structure?.horizons || []).find((x) => x.sessions === +hz);   // the 1D–2Y forecast, if this window is there
+      const e = ts ? { exp_ret: ts.expected, q10: ts.range80[0], q90: ts.range80[1] } : p.forecast.horizons[hz] || {};
+      const w = p.track ? p.track.weight : p.book.weight;
       return `<article class="card pick" data-t="${esc(p.ticker)}">
         <div class="hd"><span class="tk">${esc(p.ticker.replace(".NS", ""))}</span><span class="nm">${esc(p.name || p.sector || "")}</span></div>
         <div class="kpis"><div><small>weight</small><b>${(100 * w).toFixed(1)}%</b></div>
@@ -118,7 +161,7 @@ async function renderPicks() {
           <div><small>rank</small><b>${ord(p.forecast.percentile)} pct</b></div></div>
         <div class="chips">${p.drivers.pushing_up.slice(0, 3).map((d) => `<span class="chip up">${esc(d.label)}: ${esc(d.value_text)}</span>`).join("")}
           ${p.drivers.pushing_down.slice(0, 1).map((d) => `<span class="chip dn">${esc(d.label)}: ${esc(d.value_text)}</span>`).join("")}</div>
-      </article>`; }).join("") + (r.evidence?.text ? `<p class="caveat" style="grid-column:1/-1">${esc(r.evidence.text)}</p>` : "");
+      </article>`; }).join("") + (r.evidence?.text && !t?.evidence?.text ? `<p class="caveat" style="grid-column:1/-1">${esc(r.evidence.text)}</p>` : "");
     $$(".pick", el).forEach((c) => c.addEventListener("click", () => { show("forecast"); openTicker(c.dataset.t); }));
   } catch (e) { el.innerHTML = `<p class="msg">${esc(e.message)}</p>`; }
 }
@@ -133,7 +176,13 @@ function driverBars(dr) {
 }
 
 async function openTicker(t, opts = {}) {
-  const el = $("#detail"); el.innerHTML = `<div class="spin">Loading ${esc(t)}…</div>`;
+  const box = $("#detail");
+  if (!opts.narrative && !opts.live) {
+    box.innerHTML = `<div id="chartBox"><div class="spin">Loading the ${esc(t)} chart…</div></div><div id="fcBox"></div>`;
+    const cb = $("#chartBox");
+    getChart(t).then((x) => mountChart(cb, x)).catch((e) => { cb.innerHTML = `<p class="msg">Chart: ${esc(e.message)}</p>`; });
+  }
+  const el = $("#fcBox"); el.innerHTML = `<div class="spin">Loading ${esc(t)}…</div>`;
   try {
     const r = await getForecast(t, opts);
     const hz = Object.entries(r.forecast.horizons).sort((a, b) => +a[0] - +b[0]);
@@ -146,8 +195,9 @@ async function openTicker(t, opts = {}) {
       ${S.mode === "live" && !r.compact ? `<div class="row" style="margin-bottom:.6rem"><button id="btnNarr" class="ghost">Explain in words</button><button id="btnLive" class="ghost">Live quote</button></div>` : ""}
       ${r.narrative?.text ? `<div class="narr">${esc(r.narrative.text)}</div>` : r.narrative?.error ? `<p class="msg">${esc(r.narrative.error)}</p>` : ""}
       ${r.live ? `<p>Live (delayed): ${r.live.last != null ? cur() + r.live.last.toFixed(2) + " · " + pct(r.live.move_since_forecast_close) + " since the close the forecast used" : esc(r.live.error || "")}</p>` : ""}
+      ${termTable(r.term_structure)}
       <div class="two">
-        <div><h3>Forecast</h3><table><tr><th>horizon</th><th class="n">expected</th><th class="n">80% band</th><th class="n">weight</th></tr>
+        <div><h3>Model score by horizon</h3><table><tr><th>horizon</th><th class="n">expected</th><th class="n">80% band</th><th class="n">weight</th></tr>
           ${hz.map(([h, v]) => `<tr><td>${h} sessions</td><td class="n ${cls(v.exp_ret)}">${pct(v.exp_ret)}</td><td class="n">${pct(v.q10)} … ${pct(v.q90)}</td><td class="n">${v.weight != null ? (100 * v.weight).toFixed(0) + "%" : "–"}</td></tr>`).join("")}
           </table>
           <p>Rank ${r.forecast.rank} of ${r.forecast.universe_size} (${ord(r.forecast.percentile)} percentile).
@@ -186,7 +236,20 @@ async function runSim(ev) {
   const raw = $("#hold").value.trim(); let holdings = "picks";
   if (raw && raw.toLowerCase() !== "picks") holdings = Object.fromEntries(raw.split(/[,\n]/).map((x) => x.trim()).filter(Boolean).map((x) => { const [t, w] = x.split(/[=: ]+/); return [t.toUpperCase(), parseFloat(w)]; }));
   try {
-    const r = await api("/v1/simulate/portfolio", { market: S.market, holdings, horizon_days: +$("#hz").value, paths: +$("#paths").value, drift: $("#drift").value });
+    let r;
+    if (S.mode === "live") r = await api("/v1/simulate/portfolio", { market: S.market, holdings, horizon_days: +$("#hz").value, paths: +$("#paths").value, drift: $("#drift").value });
+    else {   // snapshot: simulate in the browser from the encrypted chart data
+      if (holdings === "picks") { const p = (await getPicks()).picks; holdings = Object.fromEntries(p.map((x) => [x.ticker, x.track ? x.track.weight : x.book.weight])); }
+      const sh = S.snap.markets[S.market].chart?.shards || {};
+      const fix = (t) => sh[t] ? t : sh[t + ".NS"] ? t + ".NS" : null;
+      const bad = Object.keys(holdings).filter((t) => !fix(t));
+      if (bad.length === Object.keys(holdings).length) throw new Error(`no price history in this snapshot for ${bad.join(", ")}`);
+      holdings = Object.fromEntries(Object.entries(holdings).filter(([t]) => fix(t)).map(([t, w]) => [fix(t), w]));
+      const tot = Object.values(holdings).reduce((a, b) => a + b, 0); if (!(tot > 0)) throw new Error("weights must be positive");
+      if (tot > 1.0001) holdings = Object.fromEntries(Object.entries(holdings).map(([t, w]) => [t, w / tot]));
+      r = await simPortfolioLocal(holdings, Math.min(252, +$("#hz").value), Math.min(20000, +$("#paths").value), $("#drift").value);
+      if (bad.length) r.note += ` · left out (no price history in the snapshot): ${bad.join(", ")}; their weight is held as cash`;
+    }
     const q = r.quantiles; const keys = ["p05", "p10", "p25", "p50", "p75", "p90", "p95"];
     const mn = Math.min(q.p05, 0), mx = Math.max(q.p95, 0); const X = (v) => 30 + ((v - mn) / (mx - mn || 1)) * 700;
     el.innerHTML = `<div class="card"><h2>${r.horizon_days}-session outlook · ${r.paths.toLocaleString()} paths · ${esc(r.drift)} drift</h2>
@@ -251,7 +314,8 @@ function show(tab) {
   if (tab === "backtest") btOptions();
 }
 function setMarket(m) {
-  S.market = m; $$(".mk").forEach((b) => b.classList.toggle("on", b.dataset.m === m));
+  S.market = m; S.track = ""; S.seg = ""; S.hz = ""; $$(".hz").forEach((x) => x.classList.toggle("on", !x.dataset.hz)); renderTrackBar();
+  $$(".mk").forEach((b) => b.classList.toggle("on", b.dataset.m === m));
   $("#detail").innerHTML = ""; $("#results").innerHTML = ""; renderPicks();
   const t = $(".tab.on")?.dataset.t; if (t === "evidence" || t === "backtest") show(t);
 }
@@ -260,13 +324,34 @@ async function start(token, apiBase, remember) {
   try { await unlock(token, apiBase); }
   catch (e) { $("#loginMsg").textContent = e.message; return; }
   if (remember) { store.set("ts_token", token); store.set("ts_api", apiBase); }
-  $("#login").hidden = true; $("#app").hidden = false; setMode(); renderPicks();
+  $("#login").hidden = true; $("#app").hidden = false; setMode(); renderTrackBar(); renderPicks();
 }
 $("#loginForm").addEventListener("submit", (e) => { e.preventDefault(); start($("#tok").value.trim(), $("#api").value.trim(), $("#remember").checked); });
 $("#lock").addEventListener("click", () => { store.del("ts_token"); location.reload(); });
 $$(".mk").forEach((b) => b.addEventListener("click", () => setMarket(b.dataset.m)));
-$$(".trk").forEach((b) => b.addEventListener("click", () => {
-  S.track = b.dataset.tr; $$(".trk").forEach((x) => x.classList.toggle("on", x === b)); renderPicks(); }));
+const TRK_IN = [["", "Model book", "The India model's production book"], ["long", "Long-term", "Long-term track: held about a quarter"],
+  ["short", "Short-term", "Short-term track: rebuilt every week"], ["mixed", "Mixed", "Mixed track: checked monthly"]];
+const US_SEG = [["", "Model book", "The US production model's book (all sizes)"], ["large", "Large cap", "Established US companies worth $10B or more"],
+  ["mid", "Mid cap", "Established US companies worth $2–10B"]];
+const US_TERM = [["short", "Short-term", "Last month's biggest losers (short-term reversal), re-formed monthly"],
+  ["mid", "Mid-term", "12-2 month momentum leaders, re-formed monthly"], ["long", "Long-term", "Conservative asset growth, re-formed yearly"],
+  ["mixed", "Mixed", "One third each: most profitable, conservative, momentum"]];
+function renderTrackBar() {
+  const el = $("#trackBar");
+  const btn = (k, lab, tip, act, c) => `<button data-k="${k}" class="trk ${c}${act && !S.hz ? " on" : ""}" title="${esc(tip)}">${lab}</button>`;
+  el.innerHTML = S.market === "in" ? TRK_IN.map(([k, l, t]) => btn(k, l, t, S.track === k, "tr")).join("")
+    : US_SEG.map(([k, l, t]) => btn(k, l, t, S.seg === k, "sg")).join("") +
+      (S.seg ? `<span class="sep">›</span>` + US_TERM.map(([k, l, t]) => btn(k, l, t, S.term === k, "tm")).join("") : "");
+  $$("button", el).forEach((b) => b.addEventListener("click", () => {
+    if (b.classList.contains("tr")) S.track = b.dataset.k;
+    else { if (b.classList.contains("sg")) S.seg = b.dataset.k; else S.term = b.dataset.k; S.track = S.seg ? `${S.seg}-${S.term}` : ""; }
+    S.hz = ""; $$(".hz").forEach((x) => x.classList.toggle("on", !x.dataset.hz));
+    renderTrackBar(); renderPicks(); }));
+}
+$$(".hz").forEach((b) => b.addEventListener("click", () => {
+  S.hz = b.dataset.hz; $$(".hz").forEach((x) => x.classList.toggle("on", x === b));
+  renderTrackBar();
+  renderPicks(); }));
 $$(".tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.t)));
 $("#searchForm").addEventListener("submit", async (e) => {
   e.preventDefault(); const q = $("#q").value.trim(); if (!q) return;
@@ -277,6 +362,14 @@ $("#searchForm").addEventListener("submit", async (e) => {
   } catch (err) { $("#results").innerHTML = `<p class="msg">${esc(err.message)}</p>`; }
 });
 $("#simForm").addEventListener("submit", runSim);
+$("#patForm").addEventListener("submit", async (e) => {
+  e.preventDefault(); const el = $("#patOut"); let t = $("#patT").value.trim().toUpperCase(); if (!t) return;
+  el.innerHTML = `<div class="spin">Loading ${esc(t)}…</div>`;
+  try {
+    if (S.mode !== "live") { const sh = S.snap.markets[S.market].chart?.shards || {}; if (!sh[t] && sh[t + ".NS"]) t += ".NS"; }
+    mountChart(el, await getChart(t));
+  } catch (err) { el.innerHTML = `<p class="msg">${esc(err.message)}</p>`; }
+});
 $("#btForm").addEventListener("submit", runBt);
 const saved = store.get("ts_token");
 if (saved) { $("#api").value = store.get("ts_api") || $("#api").value; start(saved, $("#api").value, true); }

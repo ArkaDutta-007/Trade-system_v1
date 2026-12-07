@@ -208,3 +208,63 @@ def api_publish(push: bool = typer.Option(True, help="force-push the site to the
     if push:
         rprint(f"pushed gh-pages {PB.push(d)} → https://{PB.DOMAIN}")
 
+
+
+# ── multi-horizon forecaster (docs/RESEARCH_FORECAST.md) ─────────────────────
+forecast_app = typer.Typer(add_completion=False, help="Term structure of forecasts, 1 session → 2 years, with calibrated ranges.")
+
+
+@forecast_app.command("term")
+def forecast_term(market: list[str] = typer.Option(["us", "in"], help="us and/or in"),
+                  cache: bool = typer.Option(False, help="reuse the cached forecast panel instead of rebuilding it")):
+    """Rebuild data/gold/forecast/term_{market}.parquet (+ .json) for the latest session (the API serves it)."""
+    from .forecast import live as FL
+    for m in market:
+        p = FL.write(m, cache=cache, log=lambda s: None)
+        df, meta = FL.load(m)
+        typer.echo(f"{m}: {df['ticker'].n_unique()} names × {df['h'].n_unique()} windows as of {meta['as_of']} → {p}")
+
+
+technical_app = typer.Typer(add_completion=False, help="Chart patterns, support/resistance, trigger simulations, buy/sell weighting.")
+us_tracks_app = typer.Typer(add_completion=False, help="US large/mid-cap research tracks (RESEARCH_US_ENGINE §9): today's holdings.")
+
+
+@us_tracks_app.command("build")
+def us_tracks_build():
+    """Rebuild data/gold/us_tracks/latest.json: established large and mid caps × short/mid/long/mixed tracks."""
+    from .alpha import us_tracks as UT
+    UT.build(log=typer.echo)
+
+
+
+@technical_app.command("build")
+def technical_build(market: list[str] = typer.Option(["us", "in"], help="us and/or in"),
+                    llm: int = typer.Option(30, help="model-written reasons for this many top buys (+ a third as many top sells); 0 = none")):
+    """Rebuild data/gold/technical/view_{market}.json (charts, patterns, simulations, buy/sell, reasons) for the site/API."""
+    from .config import _load_dotenv, find_project_root
+    from .technical import view as TV
+    _load_dotenv(find_project_root())   # LLM_* settings for the model-written reasons
+    for m in market:
+        p = TV.build(m, llm_top=llm, log=typer.echo)
+        typer.echo(f"{m}: → {p}")
+
+
+@forecast_app.command("show")
+def forecast_show(ticker: str, market: str = typer.Option("us")):
+    """One name's forecast by window (total return incl. risk-free; 50/80/90% ranges)."""
+    from .forecast import live as FL
+    got = FL.load(market)
+    if got is None:
+        raise typer.Exit("no term structure built yet: run `ts forecast term`")
+    df, meta = got
+    t = ticker.upper() + (".NS" if market == "in" and not ticker.upper().endswith(".NS") else "")
+    r = df.filter(df["ticker"] == t).sort("h")
+    if r.height == 0:
+        raise typer.Exit(f"{t} not in the {market} forecast universe")
+    pc = lambda x: f"{x:+.1%}"
+    typer.echo(f"{t} · as of {meta['as_of']}")
+    for x in r.iter_rows(named=True):
+        ev = meta["horizons"].get(str(x["h"]), {})
+        view = f"rank {x['ir_rank']} · {pc(x['alpha'])} vs market" if ev.get("stock_specific_view") else "market drift (no stock-specific view)"
+        typer.echo(f"  {x['label']:>3}: expected {pc(x['exp_simple'])} · median {pc(x['q50_simple'])} · 80% {pc(x['q10_simple'])} … {pc(x['q90_simple'])}"
+                   f" · 90% {pc(x['q05_simple'])} … {pc(x['q95_simple'])} · {view}")

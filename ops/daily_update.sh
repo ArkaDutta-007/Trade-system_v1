@@ -125,6 +125,14 @@ heavy_step "ts data fundamentals (SEC EDGAR 10-Q/10-K, as first reported)" 1200 
 heavy_step "ts alpha panel (1000-name point-in-time feature panel)" 900 ts alpha panel
 heavy_step "ts alpha tally (score matured forecasts against prices)" 600 ts alpha tally
 heavy_step "ts alpha forecast (record today's forecasts, recalibrate)" 900 ts alpha forecast --days 3
+# 1D–2Y forecast term structure with calibrated ranges (docs/RESEARCH_FORECAST.md §6.1); the API and the site serve
+# data/gold/forecast/term_us.parquet. ~5 min (panel rebuild + one GPU refit of the 1-day model every 126 sessions).
+heavy_step "ts forecast term --market us (1D–2Y forecasts, calibrated ranges)" 1200 ts forecast term --market us
+# Chart data for the site: patterns, support/resistance, trigger simulations, buy/sell weighting and written reasons
+# (docs/RESEARCH_TECHNICAL.md §2). --llm 30: qwen3.7-flash writes reasons for the 30 top and 10 bottom names (cached).
+heavy_step "ts technical build --market us (charts, patterns, reasons)" 1800 ts technical build --market us --llm 30
+# US large/mid-cap research tracks for the site (RESEARCH_US_ENGINE §9): established names × short/mid/long/mixed. ~10 s.
+heavy_step "ts us-tracks build (large/mid-cap tracks)" 300 ts us-tracks build
 # Legacy engine RETIRED 2026-10-09 (`ts daily`, `ts ledger --resolve`, `ts features -u liquid --deep`,
 # the sparse-date trim, BUY signals, future-predict/paper status, the ML-model backtest, picks_v2 and
 # the raw `ts picks` ranking): ~34 of the run's 36 minutes, feeding only books that trailed SPY by 7-8%

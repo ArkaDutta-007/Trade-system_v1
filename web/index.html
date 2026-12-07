@@ -41,11 +41,12 @@
   <div id="statusLine" class="status"></div>
 
   <section data-p="picks" class="pane">
-    <div id="trackBar" class="tracks" hidden>
-      <button data-tr="" class="trk on" title="The India model's production book">Model book</button>
-      <button data-tr="long" class="trk" title="Long-term track: held about a quarter">Long-term</button>
-      <button data-tr="short" class="trk" title="Short-term track: rebuilt every week">Short-term</button>
-      <button data-tr="mixed" class="trk" title="Mixed track: checked monthly">Mixed</button>
+    <div id="trackBar" class="tracks"></div>
+    <div id="hzBar" class="tracks" title="Best names for one forecast window: expected return relative to the market ÷ volatility">
+      <small style="align-self:center">Window:</small>
+      <button data-hz="" class="hz trk on">Book</button><button data-hz="1" class="hz trk">1D</button><button data-hz="5" class="hz trk">1W</button>
+      <button data-hz="21" class="hz trk">1M</button><button data-hz="63" class="hz trk">3M</button><button data-hz="126" class="hz trk">6M</button>
+      <button data-hz="252" class="hz trk">1Y</button><button data-hz="504" class="hz trk">2Y</button>
     </div>
     <div id="trackInfo"></div>
     <div id="picks" class="grid"></div>
@@ -70,12 +71,21 @@
         <label>Drift <select id="drift"><option value="model">model (calibrated E[r])</option><option value="historical">historical</option><option value="zero">zero</option></select></label>
       </div>
       <button type="submit">Run simulation</button>
-      <p class="hint">Block bootstrap of the holdings' joint daily returns over the last 3 years: keeps their correlation and fat tails.</p>
+      <p class="hint">Block bootstrap of the holdings' joint daily returns: keeps their correlation and fat tails. Live mode uses the last 3 years on the
+        research machine; snapshot mode runs in your browser on the last 2 years carried in the encrypted chart data.</p>
     </form>
     <div id="simOut"></div>
+    <form id="patForm" class="card form">
+      <h2>Simulate a chart-pattern trade</h2>
+      <p class="hint">Loads the stock's chart with its support/resistance and any cup-and-handle, triangle, wedge, flag, pennant, head-and-shoulders,
+        double-top/bottom or rectangle setup, then simulates entering on the trigger and exiting at the target, the stop or a time limit.</p>
+      <div class="row"><input id="patT" placeholder="Ticker (e.g. NVDA, RELIANCE)" autocomplete="off"><button type="submit">Load</button></div>
+    </form>
+    <div id="patOut"></div>
   </section>
 
   <section data-p="backtest" class="pane" hidden>
+    <p id="btNote" class="caveat" hidden>Replays need the research machine (live mode): they re-run the strategy on years of scores that are too large to ship in the snapshot. The Simulate tab works in both modes.</p>
     <form id="btForm" class="card form">
       <h2>Replay the book on honest walk-forward scores</h2>
       <div class="row3">
@@ -99,6 +109,7 @@
 </main>
 
 <footer>Research and paper trading only — not investment advice; nothing here places trades. Forecasts are model estimates with wide uncertainty.</footer>
+<script src="chart.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
